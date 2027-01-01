@@ -20,7 +20,10 @@ options="!check !strip !archcheck !tracedeps"
 #
 # goodix_gt9886_cfg_f11.bin stays in the main package: the driver has no
 # register map without it.
-subpackages="$pkgname-touch:touch"
+#
+# The split function is not called touch(): abuild sources this file, and a
+# function of that name would replace the touch command it uses later on.
+subpackages="$pkgname-touch:_touch_fw"
 
 # The files were extracted from the device's own vendor partitions (sde53
 # android/vendor, sde52 modem, sde26 bluetooth) and are signed against a
@@ -86,7 +89,7 @@ package() {
 		-t "$pkgdir"/usr/share/mkinitfs/files
 }
 
-touch() {
+_touch_fw() {
 	pkgdesc="Touch controller firmware for the stock panel of the Xiaomi Redmi K20 Pro"
 	depends="$pkgname=$pkgver-r$pkgrel"
 
