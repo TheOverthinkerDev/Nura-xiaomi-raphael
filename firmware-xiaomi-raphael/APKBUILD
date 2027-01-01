@@ -2,12 +2,25 @@
 maintainer="GengWei1997 <gw19970326@gmail.com>"
 pkgname=firmware-xiaomi-raphael
 pkgver=1
-pkgrel=0
+pkgrel=1
 pkgdesc="Firmware for Xiaomi Mi 9T Pro / Redmi K20 Pro"
 url="https://nura.eco"
 arch="aarch64"
 license="proprietary"
 options="!check !strip !archcheck !tracedeps"
+
+# goodix_gt9886_fw_f11.bin is the firmware of the touch controller on the
+# stock panel.  The goodix_gtx8 driver writes it into the controller whenever
+# the controller reports a different version, older or newer, and the firmware
+# that was there cannot be read back first.  On a replacement screen that is a
+# one-way change to a part this file was never meant for, so it is not
+# installed by default: without it the driver logs "fw update failed ...
+# [ignore]" and drives the controller as it is.  Install the -touch subpackage
+# on a phone with its original screen to get the old behaviour back.
+#
+# goodix_gt9886_cfg_f11.bin stays in the main package: the driver has no
+# register map without it.
+subpackages="$pkgname-touch:touch"
 
 # The files were extracted from the device's own vendor partitions (sde53
 # android/vendor, sde52 modem, sde26 bluetooth) and are signed against a
@@ -71,6 +84,13 @@ package() {
 	# of the initramfs like postmarketOS does it for the other Adreno SoCs.
 	install -Dm644 "$srcdir"/30-initramfs-firmware-xiaomi-raphael.files \
 		-t "$pkgdir"/usr/share/mkinitfs/files
+}
+
+touch() {
+	pkgdesc="Touch controller firmware for the stock panel of the Xiaomi Redmi K20 Pro"
+	depends="$pkgname=$pkgver-r$pkgrel"
+
+	amove usr/lib/firmware/goodix_gt9886_fw_f11.bin
 }
 
 sha512sums="
