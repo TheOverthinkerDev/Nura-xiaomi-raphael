@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:10:58 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-raphael: Add the telephoto
+ camera
+
+Describe the 8 MP telephoto camera, an OmniVision OV8856 on CCI0 master 1
+(address 0x36) and CSIPHY2 with four data lanes and a 19.2 MHz MCLK1.
+
+Everything comes from the vendor device tree and the vendor sensor module
+data of the phone: the supplies (shared 1.8 V I/O rail switched by gpio97,
+digital core regulator enabled by gpio93 and fed from S8C, L17A at 3.1 V
+fed from BOB), the reset line (gpio30), the clock rate and the lane count.
+L17A only feeds the cameras, so its range becomes the vendor's fixed
+voltage, rounded to the LDO's 8 mV step.
+
+The other three sensors (IMX586, S5K3L6, S5K3T2) have no mainline driver
+and stay undescribed; the pop-up motor is not driven.
+---
+ .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 163 +++++++++++++++++-
+ 1 file changed, 160 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+index 608ba00..0e4b544 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+@@ -181,6 +181,45 @@
+ 
+ 		start-delay-us = <4000>;
+ 	};
++
++	/*
++	 * Camera supplies, as the vendor tree wires them.  All four sensors
++	 * share one 1.8 V I/O rail, a load switch on TLMM 97 fed from S4A
++	 * (the vendor's "camera_viodd_ldo", 135 us ramp).  Each sensor has its
++	 * own digital core regulator, fed from S8C (1.352 V) and enabled by a
++	 * TLMM line; the vendor tree does not state their output voltage, so
++	 * none is claimed here.
++	 */
++	cam_vio_1p8: regulator-cam-vio {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_vio_1p8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++
++		gpio = <&tlmm 97 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <135>;
++
++		vin-supply = <&vreg_s4a_1p8>;
++
++		pinctrl-0 = <&cam_vio_en_default>;
++		pinctrl-names = "default";
++	};
++
++	/* Telephoto (OV8856) digital core, the vendor's CAMT_VDIG_EN */
++	cam_tele_dvdd: regulator-cam-tele-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_tele_dvdd";
++
++		gpio = <&tlmm 93 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++
++		vin-supply = <&vreg_s8c_1p3>;
++
++		pinctrl-0 = <&cam_tele_dvdd_en_default>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &apps_rsc {
+@@ -347,9 +386,13 @@
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
+-		vreg_l17a_3p0: ldo17 {
+-			regulator-min-microvolt = <2856000>;
+-			regulator-max-microvolt = <3008000>;
++		/*
++		 * Camera rail, and only that.  The vendor tree runs it at a
++		 * fixed 3.1 V; 3.104 V is the nearest step of this LDO.
++		 */
++		vreg_l17a_3p1: ldo17 {
++			regulator-min-microvolt = <3104000>;
++			regulator-max-microvolt = <3104000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 	};
+@@ -685,6 +728,39 @@
+ &tlmm {
+ 	gpio-reserved-ranges = <0 4>, <126 4>;
+ 
++	/*
++	 * Camera pins, 2 mA and no bias as in the vendor tree.  gpio14 is
++	 * MCLK1 and gpio30 the reset of the telephoto sensor; gpio93 and
++	 * gpio97 enable its digital core regulator and the shared I/O rail.
++	 */
++	cam_mclk1_default: cam-mclk1-default-state {
++		pins = "gpio14";
++		function = "cam_mclk";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_tele_reset_default: cam-tele-reset-default-state {
++		pins = "gpio30";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_tele_dvdd_en_default: cam-tele-dvdd-en-default-state {
++		pins = "gpio93";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_vio_en_default: cam-vio-en-default-state {
++		pins = "gpio97";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	/*
+ 	 * QUPv3 SE12 in 2-wire UART mode: the debug UART on the debug
+ 	 * header (gpio85/86), muxed to "qup12" at 2 mA like the vendor tree.
+@@ -833,6 +909,87 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * Cameras.  The phone has four sensors; this describes the first one brought
++ * up on mainline, the 8 MP telephoto, because its OV8856 has a mainline
++ * driver whose 19.2 MHz clock and 4-lane modes are exactly what the vendor
++ * sensor module data uses (3264x2448 RAW10, 720 Mbps per lane).
++ *
++ * From the vendor tree and sensor module data:
++ *
++ *   sensor            CCI bus       addr  CSIPHY  MCLK       reset  DVDD en
++ *   main   IMX586     CCI0 master 0 0x1a  0       0, gpio13  28     90
++ *   tele   OV8856     CCI0 master 1 0x36  2       1, gpio14  30     93
++ *   front  S5K3T2     CCI0 master 0 0x56  1       2, gpio15  12     95
++ *   ultra  S5K3L6     CCI1 master 0 0x10  3       3, gpio16  23     34
++ *
++ * All four use 4 data lanes in order and a 19.2 MHz clock.  The other three
++ * have no mainline driver yet and are left undescribed, so their supplies
++ * stay off.  The front sensor sits on the motorised pop-up (DRV8846 and an
++ * AK09970 hall sensor), which nothing drives here.
++ *
++ * The vendor power-up sequence for the telephoto is L17A (3.1 V), BOB, the
++ * I/O rail, the digital core, MCLK, then reset released.  L17A is fed from
++ * BOB, so naming it as the analog supply turns both on.  The lens actuator
++ * (DW9763, supply switched by gpio84) is not described: the lens stays at
++ * its rest position.
++ */
++&cci0 {
++	status = "okay";
++};
++
++&cci0_i2c1 {
++	camera@36 {
++		compatible = "ovti,ov8856";
++		reg = <0x36>;
++
++		clocks = <&camcc CAM_CC_MCLK1_CLK>;
++		clock-names = "xvclk";
++		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
++
++		dovdd-supply = <&cam_vio_1p8>;
++		avdd-supply = <&vreg_l17a_3p1>;
++		dvdd-supply = <&cam_tele_dvdd>;
++
++		pinctrl-0 = <&cam_mclk1_default &cam_tele_reset_default>;
++		pinctrl-names = "default";
++
++		orientation = <1>;
++		rotation = <270>;
++
++		port {
++			ov8856_ep: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <360000000 180000000>;
++				remote-endpoint = <&csiphy2_ep>;
++			};
++		};
++	};
++};
++
++/*
++ * The CSI PHYs take their 1.2 V from L3C, the vendor's "mipi-csi-vdd".  The
++ * vendor tree names no other supply for them.
++ */
++&camss {
++	vdd-csiphy-1p2-supply = <&vreg_l3c_1p2>;
++
++	status = "okay";
++
++	ports {
++		port@2 {
++			csiphy2_ep: endpoint {
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&ov8856_ep>;
++			};
++		};
++	};
++};
++
+ /*
+  * The rear camera's flash sits on the PM8150L flash LED block.  The vendor
+  * tree wires both of its LED channels to the one physical emitter and gangs

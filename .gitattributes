@@ -1,0 +1,2 @@
+# Patches are applied on Linux; keep them byte-identical on every checkout.
+*.patch text eol=lf
