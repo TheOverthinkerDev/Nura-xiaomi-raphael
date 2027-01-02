@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:56:39 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-raphael: Add the ultrawide
+ camera
+
+Describe the 13 MP ultrawide camera, a Samsung S5K3L6 on CCI1 master 0
+(address 0x10) and CSIPHY3 with four data lanes and a 19.2 MHz MCLK3.
+
+Everything comes from the vendor device tree and the vendor sensor module
+data of the phone: the supplies (L17A fed from BOB, the shared 1.8 V I/O
+rail, a digital core regulator enabled by gpio34 and fed from S8C), the
+reset line (gpio23), the clock pin (gpio16) and rate, and the lane count.
+The vendor gives this sensor the same orientation as the telephoto.  The
+link frequencies are those of the driver.
+
+CCI1 gets its own pin list: the one of the SoC file also claims gpio33 and
+gpio34 for its second bus, and on this phone these are a line of the pop-up
+motor and the enable line of this very sensor's digital core.
+
+The sensor names the camera power domain because MCLK3 does not start
+without it, as seen on this phone with MCLK1.  The bus holds the domain
+only for a second after its last transfer, so a driver that loads later
+would otherwise fail to probe.
+
+CAMSS creates the nodes of its subdevices only when every sensor described
+here is there.  Until this camera is known to work, a fault in it can thus
+take the telephoto away too.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 111 ++++++++++++++++--
+ 1 file changed, 104 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+index 90e84a5..c1cc3de 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+@@ -238,6 +238,23 @@
+ 		pinctrl-0 = <&cam_tele_vaf_en_default>;
+ 		pinctrl-names = "default";
+ 	};
++
++	/*
++	 * Ultrawide (S5K3L6) digital core, the vendor's CAMU_VDIG_EN.  The
++	 * vendor does not wait after switching it on.
++	 */
++	cam_ultra_dvdd: regulator-cam-ultra-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_ultra_dvdd";
++
++		gpio = <&tlmm 34 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++
++		vin-supply = <&vreg_s8c_1p3>;
++
++		pinctrl-0 = <&cam_ultra_dvdd_en_default>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &apps_rsc {
+@@ -750,7 +767,9 @@
+ 	 * Camera pins, 2 mA and no bias as in the vendor tree.  gpio14 is
+ 	 * MCLK1 and gpio30 the reset of the telephoto sensor; gpio93, gpio84
+ 	 * and gpio97 enable its digital core regulator, the supply of its
+-	 * focus motor and the shared I/O rail.
++	 * focus motor and the shared I/O rail.  For the ultrawide sensor the
++	 * clock is MCLK3 on gpio16, the reset gpio23 and the digital core
++	 * gpio34.
+ 	 */
+ 	cam_mclk1_default: cam-mclk1-default-state {
+ 		pins = "gpio14";
+@@ -787,6 +806,27 @@
+ 		bias-disable;
+ 	};
+ 
++	cam_mclk3_default: cam-mclk3-default-state {
++		pins = "gpio16";
++		function = "cam_mclk";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_ultra_reset_default: cam-ultra-reset-default-state {
++		pins = "gpio23";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_ultra_dvdd_en_default: cam-ultra-dvdd-en-default-state {
++		pins = "gpio34";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	/*
+ 	 * QUPv3 SE12 in 2-wire UART mode: the debug UART on the debug
+ 	 * header (gpio85/86), muxed to "qup12" at 2 mA like the vendor tree.
+@@ -936,10 +976,10 @@
+ };
+ 
+ /*
+- * Cameras.  The phone has four sensors; this describes the first one brought
+- * up on mainline, the 8 MP telephoto, because its OV8856 has a mainline
+- * driver whose 19.2 MHz clock and 4-lane modes are exactly what the vendor
+- * sensor module data uses (3264x2448 RAW10, 720 Mbps per lane).
++ * Cameras.  The phone has four sensors.  Described here are the 8 MP
++ * telephoto, whose OV8856 has a mainline driver with the 19.2 MHz clock and
++ * 4-lane modes of the vendor sensor module data (3264x2448 RAW10, 720 Mbps
++ * per lane), and the 13 MP ultrawide, an S5K3L6.
+  *
+  * From the vendor tree and sensor module data:
+  *
+@@ -949,12 +989,12 @@
+  *   front  S5K3T2     CCI0 master 0 0x56  1       2, gpio15  12     95
+  *   ultra  S5K3L6     CCI1 master 0 0x10  3       3, gpio16  23     34
+  *
+- * All four use 4 data lanes in order and a 19.2 MHz clock.  The other three
++ * All four use 4 data lanes in order and a 19.2 MHz clock.  The other two
+  * have no mainline driver yet and are left undescribed, so their supplies
+  * stay off.  The front sensor sits on the motorised pop-up (DRV8846 and an
+  * AK09970 hall sensor), which nothing drives here.
+  *
+- * The vendor power-up sequence for the telephoto is L17A (3.1 V), BOB, the
++ * The vendor power-up sequence for both sensors is L17A (3.1 V), BOB, the
+  * I/O rail, the digital core, MCLK, then reset released.  L17A is fed from
+  * BOB, so naming it as the analog supply turns both on.
+  *
+@@ -1014,6 +1054,55 @@
+ 	};
+ };
+ 
++/*
++ * Only the first bus of CCI1 is wired.  The pins of the second one, which the
++ * SoC file would claim as well, do other work on this phone: gpio33 belongs to
++ * the motor of the pop-up and gpio34 switches the ultrawide's digital core.
++ */
++&cci1 {
++	pinctrl-0 = <&cci2_default>;
++
++	status = "okay";
++};
++
++&cci1_i2c0 {
++	camera@10 {
++		compatible = "samsung,s5k3l6xx";
++		reg = <0x10>;
++
++		clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		/* MCLK3 only runs while this domain is on */
++		power-domains = <&camcc TITAN_TOP_GDSC>;
++
++		reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
++
++		vdda-supply = <&vreg_l17a_3p1>;
++		vddio-supply = <&cam_vio_1p8>;
++		vddd-supply = <&cam_ultra_dvdd>;
++
++		pinctrl-0 = <&cam_mclk3_default &cam_ultra_reset_default>;
++		pinctrl-names = "default";
++
++		orientation = <1>;
++		rotation = <270>;
++
++		port {
++			s5k3l6xx_ep: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <601600000 284800000>;
++				remote-endpoint = <&csiphy3_ep>;
++			};
++		};
++	};
++};
++
++&cci1_i2c1 {
++	status = "disabled";
++};
++
+ /*
+  * The CSI PHYs take their 1.2 V from L3C, the vendor's "mipi-csi-vdd".  The
+  * vendor tree names no other supply for them.
+@@ -1031,6 +1120,14 @@
+ 				remote-endpoint = <&ov8856_ep>;
+ 			};
+ 		};
++
++		port@3 {
++			csiphy3_ep: endpoint {
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&s5k3l6xx_ep>;
++			};
++		};
+ 	};
+ };
+ 
+-- 
+2.56.0.windows.4
+

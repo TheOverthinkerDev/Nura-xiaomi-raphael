@@ -1,0 +1,1107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:56:39 +0700
+Subject: [PATCH] media: i2c: Add a driver for the Samsung S5K3L6XX image
+ sensor
+
+The S5K3L6XX is a 13 MP (4208x3120) raw sensor with a CCS-like register
+map and four MIPI CSI-2 data lanes.  It is the ultrawide camera of the
+Xiaomi Redmi K20 Pro (sm8150-xiaomi-raphael).
+
+There is no driver for it in the kernel.  The structure of this one is that
+of s5k3m5.c by Vladimir Zapolskiy, a sensor of the same family.  The
+register tables are those of the GPL driver in Rockchip's kernel,
+drivers/media/i2c/s5k3l6xx.c at commit 0b42c92f7134 of
+github.com/rockchip-linux/kernel, with these changes:
+
+ - Rockchip feeds the sensor 24 MHz, this phone 19.2 MHz.  The dividers and
+   multipliers of both PLLs are recomputed so that the video clock stays at
+   720 MHz exactly.  The link runs at 601.6 instead of 600 MHz in the full
+   mode and at 284.8 instead of 284 MHz in the binned one.  The registers
+   holding the input clock and the lane rate follow.
+ - 0x3402 in the full mode takes the value it has in the binned mode
+   (0x4e46).  Purism's driver for the sensor sets the same bit in its full
+   size mode and calls it the filter of the autofocus pixels.
+ - Writes that the same table overwrites later on are left out.
+
+The modes are 4208x3120 at 30 fps and 2104x1560 (binned) at 30 to 60 fps,
+both 10 bit GRBG.  The limits of gain and exposure are those of the phone's
+vendor sensor data, and no wait while powering up is shorter than there.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/i2c/Kconfig    |   10 +
+ drivers/media/i2c/Makefile   |    1 +
+ drivers/media/i2c/s5k3l6xx.c | 1025 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 1036 insertions(+)
+ create mode 100644 drivers/media/i2c/s5k3l6xx.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 11c3025..eddfb90 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -836,6 +836,16 @@ config VIDEO_S5C73M3
+ 	  This is a V4L2 sensor driver for Samsung S5C73M3
+ 	  8 Mpixel camera.
+ 
++config VIDEO_S5K3L6XX
++	tristate "Samsung S5K3L6XX sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for Samsung S5K3L6XX 13MP raw
++	  camera sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called s5k3l6xx.
++
+ config VIDEO_S5K3M5
+ 	tristate "Samsung S5K3M5 sensor support"
+ 	select V4L2_CCI_I2C
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 59e31af..4021a73 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -133,6 +133,7 @@ obj-$(CONFIG_VIDEO_RDACM20) += rdacm20.o
+ obj-$(CONFIG_VIDEO_RDACM21) += rdacm21.o
+ obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
+ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
++obj-$(CONFIG_VIDEO_S5K3L6XX) += s5k3l6xx.o
+ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
+diff --git a/drivers/media/i2c/s5k3l6xx.c b/drivers/media/i2c/s5k3l6xx.c
+new file mode 100644
+index 0000000..12cc5e7
+--- /dev/null
++++ b/drivers/media/i2c/s5k3l6xx.c
+@@ -0,0 +1,1025 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Samsung S5K3L6XX 13 Mpixel image sensor
++ *
++ * Copyright (c) 2025 Linaro Ltd
++ * Copyright (C) 2022 Rockchip Electronics Co., Ltd.
++ *
++ * The driver follows s5k3m5.c by Vladimir Zapolskiy.  The register tables are
++ * those of Rockchip's s5k3l6xx.c (github.com/rockchip-linux/kernel, branch
++ * develop-6.1), with the PLL dividers recomputed for a 19.2 MHz clock.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++
++#define S5K3L6XX_MCLK_FREQ		(19200 * HZ_PER_KHZ)
++#define S5K3L6XX_DATA_LANES		4
++
++/*
++ * Clocks.  Rockchip's tables are for a 24 MHz input.  Everything but the PLL
++ * settings counts in units of the PLL outputs, so those outputs are kept and
++ * only the way to get there from 19.2 MHz changes:
++ *
++ *                     24 MHz (Rockchip)           19.2 MHz (here)
++ *   video PLL         24 / 4 * 120  = 720 MHz     19.2 / 2 * 75 = 720 MHz
++ *   pixel rate        720 / 6 * 4   = 480 MHz     the same
++ *   link, full size   24 / 4 * 100  = 600 MHz     19.2 / 3 * 94 = 601.6 MHz
++ *   link, binned      24 / 3 * 71 / 2 = 284 MHz   19.2 / 3 * 89 / 2 = 284.8 MHz
++ *
++ * The link PLL cannot reach 600 and 284 MHz with an input to its phase
++ * detector as high as in Rockchip's tables (6 and 8 MHz), so it takes the
++ * next step up at 6.4 MHz.
++ *
++ * 0x0136 is the input clock in MHz as 8.8 fixed point, 0x0304/0x0306 are the
++ * divider and multiplier of the video PLL, 0x030c/0x030e those of the link
++ * PLL, 0x3c16 halves the output of the latter, and 0x0820 is the resulting
++ * rate of a lane in Mbps.
++ */
++#define S5K3L6XX_PIXEL_RATE		(480 * HZ_PER_MHZ)
++
++static const s64 s5k3l6xx_link_freq_menu[] = {
++	601600 * HZ_PER_KHZ,
++	284800 * HZ_PER_KHZ,
++};
++
++/* The register map is close to that of MIPI CCS compliant sensors */
++#define S5K3L6XX_REG_CHIP_ID		CCI_REG16(0x0000)
++#define S5K3L6XX_CHIP_ID		0x30c6
++
++#define S5K3L6XX_REG_MODE_SELECT	CCI_REG8(0x0100)
++#define S5K3L6XX_MODE_STANDBY		0
++#define S5K3L6XX_MODE_STREAMING		1
++
++/*
++ * Undocumented.  Rockchip's driver sets it around the start of a stream, other
++ * drivers for this sensor do the same and call it PLL power down.
++ */
++#define S5K3L6XX_REG_PLL_PD		CCI_REG8(0x3c1e)
++
++#define S5K3L6XX_REG_EXPOSURE		CCI_REG16(0x0202)
++#define S5K3L6XX_EXPOSURE_MIN		1
++#define S5K3L6XX_EXPOSURE_MARGIN	20
++#define S5K3L6XX_EXPOSURE_DEFAULT	1000
++
++/* Analogue gain in steps of 1/32, from 1x to 16x */
++#define S5K3L6XX_REG_AGAIN		CCI_REG16(0x0204)
++#define S5K3L6XX_AGAIN_MIN		0x20
++#define S5K3L6XX_AGAIN_MAX		0x200
++
++#define S5K3L6XX_REG_VTS		CCI_REG16(0x0340)
++#define S5K3L6XX_VTS_MAX		0xffff
++
++#define S5K3L6XX_REG_HTS		CCI_REG16(0x0342)
++#define S5K3L6XX_REG_X_ADDR_START	CCI_REG16(0x0344)
++#define S5K3L6XX_REG_Y_ADDR_START	CCI_REG16(0x0346)
++#define S5K3L6XX_REG_X_ADDR_END		CCI_REG16(0x0348)
++#define S5K3L6XX_REG_Y_ADDR_END		CCI_REG16(0x034a)
++#define S5K3L6XX_REG_X_OUTPUT_SIZE	CCI_REG16(0x034c)
++#define S5K3L6XX_REG_Y_OUTPUT_SIZE	CCI_REG16(0x034e)
++
++#define S5K3L6XX_REG_TEST_PATTERN	CCI_REG16(0x0600)
++
++/* 4208x3120 active pixels with 8 dummy ones on each side */
++#define S5K3L6XX_NATIVE_WIDTH		4224
++#define S5K3L6XX_NATIVE_HEIGHT		3136
++
++static const struct v4l2_rect s5k3l6xx_active_area = {
++	.left = 8,
++	.top = 8,
++	.width = 4208,
++	.height = 3120,
++};
++
++#define to_s5k3l6xx(_sd)		container_of(_sd, struct s5k3l6xx, sd)
++
++struct s5k3l6xx_mode {
++	u32 width;			/* Frame width in pixels */
++	u32 height;			/* Frame height in pixels */
++	u32 hts;			/* Line length in pixels */
++	u32 vts_min;			/* Shortest frame length in lines */
++	u32 vts_def;			/* Frame length in lines for 30 fps */
++	u32 link_freq_index;
++
++	const struct cci_reg_sequence *regs;
++	unsigned int num_regs;
++};
++
++static const char * const s5k3l6xx_test_pattern_menu[] = {
++	"Disabled",
++	"Solid colour",
++	"Colour bars",
++	"Fade to grey colour bars",
++	"PN9",
++};
++
++/* In the order in which they are switched on */
++static const char * const s5k3l6xx_supply_names[] = {
++	"vdda",		/* Analog power */
++	"vddio",	/* Digital I/O power */
++	"vddd",		/* Digital core power */
++};
++
++#define S5K3L6XX_NUM_SUPPLIES	ARRAY_SIZE(s5k3l6xx_supply_names)
++
++struct s5k3l6xx {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[S5K3L6XX_NUM_SUPPLIES];
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *exposure;
++
++	const struct s5k3l6xx_mode *mode;	/* Mode of the active state */
++};
++
++static const struct cci_reg_sequence s5k3l6xx_init_regs[] = {
++	{ CCI_REG16(0x0a02), 0x3400 },
++	{ CCI_REG16(0x3084), 0x1314 },
++	{ CCI_REG16(0x3266), 0x0001 },
++	{ CCI_REG16(0x3242), 0x2020 },
++	{ CCI_REG16(0x306a), 0x2f4c },
++	{ CCI_REG16(0x306c), 0xca01 },
++	{ CCI_REG16(0x307a), 0x0d20 },
++	{ CCI_REG16(0x309e), 0x002d },
++	{ CCI_REG16(0x3072), 0x0013 },
++	{ CCI_REG16(0x3074), 0x0977 },
++	{ CCI_REG16(0x3076), 0x9411 },
++	{ CCI_REG16(0x3024), 0x0016 },
++	{ CCI_REG16(0x3070), 0x3d00 },
++	{ CCI_REG16(0x3002), 0x0e00 },
++	{ CCI_REG16(0x3006), 0x1000 },
++	{ CCI_REG16(0x300a), 0x0c00 },
++	{ CCI_REG16(0x3010), 0x0400 },
++	{ CCI_REG16(0x3018), 0xc500 },
++	{ CCI_REG16(0x303a), 0x0204 },
++	{ CCI_REG16(0x3452), 0x0001 },
++	{ CCI_REG16(0x3454), 0x0001 },
++	{ CCI_REG16(0x3456), 0x0001 },
++	{ CCI_REG16(0x3458), 0x0001 },
++	{ CCI_REG16(0x345a), 0x0002 },
++	{ CCI_REG16(0x345c), 0x0014 },
++	{ CCI_REG16(0x345e), 0x0002 },
++	{ CCI_REG16(0x3460), 0x0014 },
++	{ CCI_REG16(0x3464), 0x0006 },
++	{ CCI_REG16(0x3466), 0x0012 },
++	{ CCI_REG16(0x3468), 0x0012 },
++	{ CCI_REG16(0x346a), 0x0012 },
++	{ CCI_REG16(0x346c), 0x0012 },
++	{ CCI_REG16(0x346e), 0x0012 },
++	{ CCI_REG16(0x3470), 0x0012 },
++	{ CCI_REG16(0x3472), 0x0008 },
++	{ CCI_REG16(0x3474), 0x0004 },
++	{ CCI_REG16(0x3476), 0x0044 },
++	{ CCI_REG16(0x3478), 0x0004 },
++	{ CCI_REG16(0x347a), 0x0044 },
++	{ CCI_REG16(0x347e), 0x0006 },
++	{ CCI_REG16(0x3480), 0x0010 },
++	{ CCI_REG16(0x3482), 0x0010 },
++	{ CCI_REG16(0x3484), 0x0010 },
++	{ CCI_REG16(0x3486), 0x0010 },
++	{ CCI_REG16(0x3488), 0x0010 },
++	{ CCI_REG16(0x348a), 0x0010 },
++	{ CCI_REG16(0x348e), 0x000c },
++	{ CCI_REG16(0x3490), 0x004c },
++	{ CCI_REG16(0x3492), 0x000c },
++	{ CCI_REG16(0x3494), 0x004c },
++	{ CCI_REG16(0x3496), 0x0020 },
++	{ CCI_REG16(0x3498), 0x0006 },
++	{ CCI_REG16(0x349a), 0x0008 },
++	{ CCI_REG16(0x349c), 0x0008 },
++	{ CCI_REG16(0x349e), 0x0008 },
++	{ CCI_REG16(0x34a0), 0x0008 },
++	{ CCI_REG16(0x34a2), 0x0008 },
++	{ CCI_REG16(0x34a4), 0x0008 },
++	{ CCI_REG16(0x34a8), 0x001a },
++	{ CCI_REG16(0x34aa), 0x002a },
++	{ CCI_REG16(0x34ac), 0x001a },
++	{ CCI_REG16(0x34ae), 0x002a },
++	{ CCI_REG16(0x34b0), 0x0080 },
++	{ CCI_REG16(0x34b2), 0x0006 },
++	{ CCI_REG16(0x32a2), 0x0000 },
++	{ CCI_REG16(0x32a4), 0x0000 },
++	{ CCI_REG16(0x32a6), 0x0000 },
++	{ CCI_REG16(0x32a8), 0x0000 },
++};
++
++static const struct cci_reg_sequence s5k3l6xx_4208x3120_regs[] = {
++	{ S5K3L6XX_REG_X_ADDR_START, 0x0008 },
++	{ S5K3L6XX_REG_Y_ADDR_START, 0x0008 },
++	{ S5K3L6XX_REG_X_ADDR_END, 0x1077 },
++	{ S5K3L6XX_REG_Y_ADDR_END, 0x0c37 },
++	{ S5K3L6XX_REG_X_OUTPUT_SIZE, 0x1070 },
++	{ S5K3L6XX_REG_Y_OUTPUT_SIZE, 0x0c30 },
++	{ CCI_REG16(0x0900), 0x0000 },
++	{ CCI_REG16(0x0380), 0x0001 },
++	{ CCI_REG16(0x0382), 0x0001 },
++	{ CCI_REG16(0x0384), 0x0001 },
++	{ CCI_REG16(0x0386), 0x0001 },
++	{ CCI_REG16(0x0114), 0x0330 },
++	{ CCI_REG16(0x0110), 0x0002 },
++
++	/* Clocks, see above */
++	{ CCI_REG16(0x0136), 0x1333 },
++	{ CCI_REG16(0x0304), 0x0002 },
++	{ CCI_REG16(0x0306), 0x004b },
++	{ CCI_REG16(0x3c1e), 0x0000 },
++	{ CCI_REG16(0x030c), 0x0003 },
++	{ CCI_REG16(0x030e), 0x005e },
++	{ CCI_REG16(0x3c16), 0x0000 },
++	{ CCI_REG16(0x0300), 0x0006 },
++
++	{ S5K3L6XX_REG_HTS, 0x1320 },
++	{ S5K3L6XX_REG_VTS, 0x0cbc },
++	{ CCI_REG16(0x38c4), 0x0009 },
++	{ CCI_REG16(0x38d8), 0x002a },
++	{ CCI_REG16(0x38da), 0x000a },
++	{ CCI_REG16(0x38dc), 0x000b },
++	{ CCI_REG16(0x38c2), 0x000a },
++	{ CCI_REG16(0x38c0), 0x000f },
++	{ CCI_REG16(0x38d6), 0x000a },
++	{ CCI_REG16(0x38d4), 0x0009 },
++	{ CCI_REG16(0x38b0), 0x000f },
++	{ CCI_REG16(0x3932), 0x1000 },
++	{ CCI_REG16(0x3934), 0x0180 },
++	{ CCI_REG16(0x3938), 0x000c },
++	{ CCI_REG16(0x0820), 0x04b3 },
++	{ CCI_REG16(0x380c), 0x0090 },
++	{ CCI_REG16(0x3064), 0xefcf },
++	{ CCI_REG16(0x309c), 0x0640 },
++	{ CCI_REG16(0x3090), 0x8800 },
++	{ CCI_REG16(0x3238), 0x000c },
++	{ CCI_REG16(0x314a), 0x5f00 },
++	{ CCI_REG16(0x3300), 0x0000 },
++	{ CCI_REG16(0x3400), 0x0000 },
++	{ CCI_REG16(0x3402), 0x4e46 },
++	{ CCI_REG16(0x32b2), 0x0006 },
++	{ CCI_REG16(0x32b4), 0x0006 },
++	{ CCI_REG16(0x32b6), 0x0006 },
++	{ CCI_REG16(0x32b8), 0x0006 },
++	{ CCI_REG16(0x3c34), 0x0008 },
++	{ CCI_REG16(0x3c36), 0x0000 },
++	{ CCI_REG16(0x3c38), 0x0000 },
++	{ CCI_REG16(0x393e), 0x4000 },
++};
++
++static const struct cci_reg_sequence s5k3l6xx_2104x1560_regs[] = {
++	{ CCI_REG16(0x3066), 0x7e00 },
++	{ CCI_REG16(0x3004), 0x0800 },
++	{ S5K3L6XX_REG_X_ADDR_START, 0x0008 },
++	{ S5K3L6XX_REG_Y_ADDR_START, 0x0008 },
++	{ S5K3L6XX_REG_X_ADDR_END, 0x1077 },
++	{ S5K3L6XX_REG_Y_ADDR_END, 0x0c37 },
++	{ S5K3L6XX_REG_X_OUTPUT_SIZE, 0x0838 },
++	{ S5K3L6XX_REG_Y_OUTPUT_SIZE, 0x0618 },
++	{ CCI_REG16(0x0900), 0x0122 },
++	{ CCI_REG16(0x0380), 0x0001 },
++	{ CCI_REG16(0x0382), 0x0001 },
++	{ CCI_REG16(0x0384), 0x0001 },
++	{ CCI_REG16(0x0386), 0x0003 },
++	{ CCI_REG16(0x0114), 0x0330 },
++	{ CCI_REG16(0x0110), 0x0002 },
++
++	/* Clocks, see above */
++	{ CCI_REG16(0x0136), 0x1333 },
++	{ CCI_REG16(0x0304), 0x0002 },
++	{ CCI_REG16(0x0306), 0x004b },
++	{ CCI_REG16(0x3c1e), 0x0000 },
++	{ CCI_REG16(0x030c), 0x0003 },
++	{ CCI_REG16(0x030e), 0x0059 },
++	{ CCI_REG16(0x3c16), 0x0001 },
++	{ CCI_REG16(0x0300), 0x0006 },
++
++	{ S5K3L6XX_REG_HTS, 0x1320 },
++	{ S5K3L6XX_REG_VTS, 0x0cbc },
++	{ CCI_REG16(0x38c4), 0x0004 },
++	{ CCI_REG16(0x38d8), 0x0011 },
++	{ CCI_REG16(0x38da), 0x0005 },
++	{ CCI_REG16(0x38dc), 0x0005 },
++	{ CCI_REG16(0x38c2), 0x0005 },
++	{ CCI_REG16(0x38c0), 0x0004 },
++	{ CCI_REG16(0x38d6), 0x0004 },
++	{ CCI_REG16(0x38d4), 0x0004 },
++	{ CCI_REG16(0x38b0), 0x0007 },
++	{ CCI_REG16(0x3932), 0x1000 },
++	{ CCI_REG16(0x3934), 0x0180 },
++	{ CCI_REG16(0x3938), 0x000c },
++	{ CCI_REG16(0x0820), 0x0239 },
++	{ CCI_REG16(0x380c), 0x0049 },
++	{ CCI_REG16(0x3064), 0xffcf },
++	{ CCI_REG16(0x309c), 0x0640 },
++	{ CCI_REG16(0x3090), 0x8000 },
++	{ CCI_REG16(0x3238), 0x000b },
++	{ CCI_REG16(0x314a), 0x5f02 },
++	{ CCI_REG16(0x3300), 0x0000 },
++	{ CCI_REG16(0x3400), 0x0000 },
++	{ CCI_REG16(0x3402), 0x4e46 },
++	{ CCI_REG16(0x32b2), 0x0008 },
++	{ CCI_REG16(0x32b4), 0x0008 },
++	{ CCI_REG16(0x32b6), 0x0008 },
++	{ CCI_REG16(0x32b8), 0x0008 },
++	{ CCI_REG16(0x3c34), 0x0048 },
++	{ CCI_REG16(0x3c36), 0x3000 },
++	{ CCI_REG16(0x3c38), 0x0020 },
++	{ CCI_REG16(0x393e), 0x4000 },
++	{ CCI_REG16(0x303a), 0x0204 },
++	{ CCI_REG16(0x3034), 0x4b01 },
++	{ CCI_REG16(0x3036), 0x0029 },
++	{ CCI_REG16(0x3032), 0x4800 },
++	{ CCI_REG16(0x320e), 0x049e },
++};
++
++static const struct s5k3l6xx_mode s5k3l6xx_supported_modes[] = {
++	{
++		.width = 4208,
++		.height = 3120,
++		.hts = 4896,
++		.vts_min = 3260,
++		.vts_def = 3260,
++		.link_freq_index = 0,
++		.regs = s5k3l6xx_4208x3120_regs,
++		.num_regs = ARRAY_SIZE(s5k3l6xx_4208x3120_regs),
++	},
++	{
++		/* Binned 2x2, up to 60 fps */
++		.width = 2104,
++		.height = 1560,
++		.hts = 4896,
++		.vts_min = 1634,
++		.vts_def = 3260,
++		.link_freq_index = 1,
++		.regs = s5k3l6xx_2104x1560_regs,
++		.num_regs = ARRAY_SIZE(s5k3l6xx_2104x1560_regs),
++	},
++};
++
++static int s5k3l6xx_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct s5k3l6xx *s5k3l6xx = container_of(ctrl->handler, struct s5k3l6xx,
++						 ctrl_handler);
++	const struct s5k3l6xx_mode *mode = s5k3l6xx->mode;
++	s64 exposure_max;
++	int ret;
++
++	/* A longer frame allows a longer exposure */
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		exposure_max = mode->height + ctrl->val -
++			       S5K3L6XX_EXPOSURE_MARGIN;
++		ret = __v4l2_ctrl_modify_range(s5k3l6xx->exposure,
++					       S5K3L6XX_EXPOSURE_MIN,
++					       exposure_max, 1,
++					       S5K3L6XX_EXPOSURE_DEFAULT);
++		if (ret)
++			return ret;
++	}
++
++	/* Without power the values are only kept; starting a stream sets them */
++	if (pm_runtime_get_if_active(s5k3l6xx->dev) <= 0)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_AGAIN,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_EXPOSURE,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_VBLANK:
++		ret = cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_VTS,
++				mode->height + ctrl->val, NULL);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_TEST_PATTERN,
++				ctrl->val, NULL);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(s5k3l6xx->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops s5k3l6xx_ctrl_ops = {
++	.s_ctrl = s5k3l6xx_set_ctrl,
++};
++
++static int s5k3l6xx_init_controls(struct s5k3l6xx *s5k3l6xx)
++{
++	struct v4l2_ctrl_handler *ctrl_hdlr = &s5k3l6xx->ctrl_handler;
++	const struct s5k3l6xx_mode *mode = s5k3l6xx->mode;
++	struct v4l2_fwnode_device_properties props;
++	s64 hblank;
++	int ret;
++
++	v4l2_ctrl_handler_init(ctrl_hdlr, 9);
++
++	/* The first three have no s_ctrl, they only describe the mode */
++	s5k3l6xx->link_freq =
++		v4l2_ctrl_new_int_menu(ctrl_hdlr, NULL, V4L2_CID_LINK_FREQ,
++				       ARRAY_SIZE(s5k3l6xx_link_freq_menu) - 1,
++				       mode->link_freq_index,
++				       s5k3l6xx_link_freq_menu);
++	if (s5k3l6xx->link_freq)
++		s5k3l6xx->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_PIXEL_RATE,
++			  S5K3L6XX_PIXEL_RATE, S5K3L6XX_PIXEL_RATE, 1,
++			  S5K3L6XX_PIXEL_RATE);
++
++	hblank = mode->hts - mode->width;
++	s5k3l6xx->hblank = v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_HBLANK,
++					     hblank, hblank, 1, hblank);
++	if (s5k3l6xx->hblank)
++		s5k3l6xx->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	s5k3l6xx->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &s5k3l6xx_ctrl_ops,
++					     V4L2_CID_VBLANK,
++					     mode->vts_min - mode->height,
++					     S5K3L6XX_VTS_MAX - mode->height, 1,
++					     mode->vts_def - mode->height);
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &s5k3l6xx_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  S5K3L6XX_AGAIN_MIN, S5K3L6XX_AGAIN_MAX, 1,
++			  S5K3L6XX_AGAIN_MIN);
++
++	s5k3l6xx->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &s5k3l6xx_ctrl_ops,
++					       V4L2_CID_EXPOSURE,
++					       S5K3L6XX_EXPOSURE_MIN,
++					       mode->vts_def -
++					       S5K3L6XX_EXPOSURE_MARGIN, 1,
++					       S5K3L6XX_EXPOSURE_DEFAULT);
++
++	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &s5k3l6xx_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(s5k3l6xx_test_pattern_menu) - 1,
++				     0, 0, s5k3l6xx_test_pattern_menu);
++
++	ret = v4l2_fwnode_device_parse(s5k3l6xx->dev, &props);
++	if (ret)
++		goto error_free_hdlr;
++
++	/* Returns the error of any of the controls above, too */
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &s5k3l6xx_ctrl_ops,
++					      &props);
++	if (ret)
++		goto error_free_hdlr;
++
++	s5k3l6xx->sd.ctrl_handler = ctrl_hdlr;
++
++	return 0;
++
++error_free_hdlr:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++
++	return ret;
++}
++
++static int s5k3l6xx_enable_streams(struct v4l2_subdev *sd,
++				   struct v4l2_subdev_state *state, u32 pad,
++				   u64 streams_mask)
++{
++	struct s5k3l6xx *s5k3l6xx = to_s5k3l6xx(sd);
++	const struct s5k3l6xx_mode *mode = s5k3l6xx->mode;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(s5k3l6xx->dev);
++	if (ret)
++		return ret;
++
++	/*
++	 * Standby and no mirroring.  The writes to the chip id register are
++	 * undocumented, all known tables for this sensor begin with them.
++	 */
++	cci_write(s5k3l6xx->regmap, CCI_REG16(0x0100), 0x0000, &ret);
++	cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_CHIP_ID, 0x0060, &ret);
++	cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_CHIP_ID, S5K3L6XX_CHIP_ID,
++		  &ret);
++	if (ret)
++		goto error;
++
++	usleep_range(3 * USEC_PER_MSEC, 4 * USEC_PER_MSEC);
++
++	cci_multi_reg_write(s5k3l6xx->regmap, s5k3l6xx_init_regs,
++			    ARRAY_SIZE(s5k3l6xx_init_regs), &ret);
++	cci_multi_reg_write(s5k3l6xx->regmap, mode->regs, mode->num_regs, &ret);
++	if (ret)
++		goto error;
++
++	ret = __v4l2_ctrl_handler_setup(&s5k3l6xx->ctrl_handler);
++
++	cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_PLL_PD, 1, &ret);
++	cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_MODE_SELECT,
++		  S5K3L6XX_MODE_STREAMING, &ret);
++	cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_PLL_PD, 0, &ret);
++	if (ret)
++		goto error;
++
++	return 0;
++
++error:
++	dev_err(s5k3l6xx->dev, "failed to start streaming: %d\n", ret);
++	pm_runtime_put(s5k3l6xx->dev);
++
++	return ret;
++}
++
++static int s5k3l6xx_disable_streams(struct v4l2_subdev *sd,
++				    struct v4l2_subdev_state *state, u32 pad,
++				    u64 streams_mask)
++{
++	struct s5k3l6xx *s5k3l6xx = to_s5k3l6xx(sd);
++	int ret;
++
++	ret = cci_write(s5k3l6xx->regmap, S5K3L6XX_REG_MODE_SELECT,
++			S5K3L6XX_MODE_STANDBY, NULL);
++	if (ret)
++		dev_err(s5k3l6xx->dev, "failed to stop streaming: %d\n", ret);
++
++	/* The sensor finishes the frame it is sending before it stops */
++	fsleep(30 * USEC_PER_MSEC);
++
++	pm_runtime_put(s5k3l6xx->dev);
++
++	return ret;
++}
++
++static void s5k3l6xx_fill_pad_format(const struct s5k3l6xx_mode *mode,
++				     struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++/* Make @mode the active one and take its limits and defaults */
++static int s5k3l6xx_set_mode(struct s5k3l6xx *s5k3l6xx,
++			     const struct s5k3l6xx_mode *mode)
++{
++	s64 hblank = mode->hts - mode->width;
++	s64 vblank = mode->vts_def - mode->height;
++	int ret;
++
++	/* The handler of V4L2_CID_VBLANK needs the new height */
++	s5k3l6xx->mode = mode;
++
++	ret = __v4l2_ctrl_s_ctrl(s5k3l6xx->link_freq, mode->link_freq_index);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(s5k3l6xx->hblank, hblank, hblank, 1,
++				       hblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(s5k3l6xx->vblank,
++				       mode->vts_min - mode->height,
++				       S5K3L6XX_VTS_MAX - mode->height, 1,
++				       vblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_s_ctrl(s5k3l6xx->vblank, vblank);
++	if (ret)
++		return ret;
++
++	/* The same vblank as before leaves the limit of the old height */
++	ret = __v4l2_ctrl_modify_range(s5k3l6xx->exposure,
++				       S5K3L6XX_EXPOSURE_MIN,
++				       mode->vts_def - S5K3L6XX_EXPOSURE_MARGIN,
++				       1, S5K3L6XX_EXPOSURE_DEFAULT);
++	if (ret)
++		return ret;
++
++	return __v4l2_ctrl_s_ctrl(s5k3l6xx->exposure,
++				  S5K3L6XX_EXPOSURE_DEFAULT);
++}
++
++static int s5k3l6xx_set_pad_format(struct v4l2_subdev *sd,
++				   const struct v4l2_subdev_client_info *ci,
++				   struct v4l2_subdev_state *state,
++				   struct v4l2_subdev_format *fmt)
++{
++	struct s5k3l6xx *s5k3l6xx = to_s5k3l6xx(sd);
++	const struct s5k3l6xx_mode *mode;
++	int ret;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
++	    v4l2_subdev_is_streaming(sd))
++		return -EBUSY;
++
++	mode = v4l2_find_nearest_size(s5k3l6xx_supported_modes,
++				      ARRAY_SIZE(s5k3l6xx_supported_modes),
++				      width, height,
++				      fmt->format.width, fmt->format.height);
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && s5k3l6xx->mode != mode) {
++		ret = s5k3l6xx_set_mode(s5k3l6xx, mode);
++		if (ret)
++			return ret;
++	}
++
++	s5k3l6xx_fill_pad_format(mode, &fmt->format);
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	return 0;
++}
++
++static int s5k3l6xx_enum_mbus_code(struct v4l2_subdev *sd,
++				   struct v4l2_subdev_state *state,
++				   struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++
++	return 0;
++}
++
++static int s5k3l6xx_enum_frame_size(struct v4l2_subdev *sd,
++				    struct v4l2_subdev_state *state,
++				    struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index >= ARRAY_SIZE(s5k3l6xx_supported_modes))
++		return -EINVAL;
++
++	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
++		return -EINVAL;
++
++	fse->min_width = s5k3l6xx_supported_modes[fse->index].width;
++	fse->max_width = fse->min_width;
++	fse->min_height = s5k3l6xx_supported_modes[fse->index].height;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++static int s5k3l6xx_get_selection(struct v4l2_subdev *sd,
++				  const struct v4l2_subdev_client_info *ci,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = S5K3L6XX_NATIVE_WIDTH;
++		sel->r.height = S5K3L6XX_NATIVE_HEIGHT;
++		return 0;
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		/* Both modes read all active pixels */
++		sel->r = s5k3l6xx_active_area;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int s5k3l6xx_init_state(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state)
++{
++	s5k3l6xx_fill_pad_format(&s5k3l6xx_supported_modes[0],
++				 v4l2_subdev_state_get_format(state, 0));
++
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops s5k3l6xx_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops s5k3l6xx_pad_ops = {
++	.set_fmt = s5k3l6xx_set_pad_format,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.get_selection = s5k3l6xx_get_selection,
++	.enum_mbus_code = s5k3l6xx_enum_mbus_code,
++	.enum_frame_size = s5k3l6xx_enum_frame_size,
++	.enable_streams = s5k3l6xx_enable_streams,
++	.disable_streams = s5k3l6xx_disable_streams,
++};
++
++static const struct v4l2_subdev_ops s5k3l6xx_subdev_ops = {
++	.video = &s5k3l6xx_video_ops,
++	.pad = &s5k3l6xx_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops s5k3l6xx_internal_ops = {
++	.init_state = s5k3l6xx_init_state,
++};
++
++static const struct media_entity_operations s5k3l6xx_subdev_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static int s5k3l6xx_identify_sensor(struct s5k3l6xx *s5k3l6xx)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(s5k3l6xx->regmap, S5K3L6XX_REG_CHIP_ID, &val, NULL);
++	if (ret)
++		return dev_err_probe(s5k3l6xx->dev, ret,
++				     "failed to read chip id\n");
++
++	if (val != S5K3L6XX_CHIP_ID)
++		return dev_err_probe(s5k3l6xx->dev, -ENODEV,
++				     "chip id mismatch: %x!=%llx\n",
++				     S5K3L6XX_CHIP_ID, val);
++
++	return 0;
++}
++
++static int s5k3l6xx_check_hwcfg(struct s5k3l6xx *s5k3l6xx)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(s5k3l6xx->dev), *ep;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	unsigned long freq_bitmap;
++	int ret;
++
++	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
++	if (!ep)
++		return -EINVAL;
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return ret;
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != S5K3L6XX_DATA_LANES) {
++		dev_err(s5k3l6xx->dev, "Invalid number of data lanes: %u\n",
++			bus_cfg.bus.mipi_csi2.num_data_lanes);
++		ret = -EINVAL;
++		goto endpoint_free;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(s5k3l6xx->dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       s5k3l6xx_link_freq_menu,
++				       ARRAY_SIZE(s5k3l6xx_link_freq_menu),
++				       &freq_bitmap);
++	if (ret)
++		goto endpoint_free;
++
++	/* Each mode has its own link frequency, and all modes are offered */
++	if (freq_bitmap != GENMASK(ARRAY_SIZE(s5k3l6xx_link_freq_menu) - 1, 0)) {
++		dev_err(s5k3l6xx->dev, "Not all link frequencies are allowed\n");
++		ret = -EINVAL;
++	}
++
++endpoint_free:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int s5k3l6xx_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct s5k3l6xx *s5k3l6xx = to_s5k3l6xx(sd);
++	unsigned int i;
++	int ret;
++
++	/* One by one: regulator_bulk_enable() does not keep to an order */
++	for (i = 0; i < S5K3L6XX_NUM_SUPPLIES; i++) {
++		ret = regulator_enable(s5k3l6xx->supplies[i].consumer);
++		if (ret) {
++			dev_err(dev, "failed to enable %s: %d\n",
++				s5k3l6xx->supplies[i].supply, ret);
++			goto disable_regulators;
++		}
++
++		/* Let the analog supply settle before the others */
++		if (i == 0)
++			usleep_range(5 * USEC_PER_MSEC, 6 * USEC_PER_MSEC);
++	}
++
++	ret = clk_prepare_enable(s5k3l6xx->mclk);
++	if (ret) {
++		dev_err(dev, "failed to enable MCLK: %d\n", ret);
++		goto disable_regulators;
++	}
++
++	usleep_range(10 * USEC_PER_MSEC, 11 * USEC_PER_MSEC);
++	gpiod_set_value_cansleep(s5k3l6xx->reset_gpio, 0);
++	usleep_range(10 * USEC_PER_MSEC, 11 * USEC_PER_MSEC);
++
++	return 0;
++
++disable_regulators:
++	while (i--)
++		regulator_disable(s5k3l6xx->supplies[i].consumer);
++
++	return ret;
++}
++
++static int s5k3l6xx_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct s5k3l6xx *s5k3l6xx = to_s5k3l6xx(sd);
++	unsigned int i = S5K3L6XX_NUM_SUPPLIES;
++
++	gpiod_set_value_cansleep(s5k3l6xx->reset_gpio, 1);
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++
++	clk_disable_unprepare(s5k3l6xx->mclk);
++	usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++
++	while (i--)
++		regulator_disable(s5k3l6xx->supplies[i].consumer);
++
++	return 0;
++}
++
++static int s5k3l6xx_probe(struct i2c_client *client)
++{
++	struct s5k3l6xx *s5k3l6xx;
++	unsigned long freq;
++	unsigned int i;
++	int ret;
++
++	s5k3l6xx = devm_kzalloc_obj(&client->dev, *s5k3l6xx);
++	if (!s5k3l6xx)
++		return -ENOMEM;
++
++	s5k3l6xx->dev = &client->dev;
++	v4l2_i2c_subdev_init(&s5k3l6xx->sd, client, &s5k3l6xx_subdev_ops);
++
++	s5k3l6xx->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(s5k3l6xx->regmap))
++		return dev_err_probe(s5k3l6xx->dev, PTR_ERR(s5k3l6xx->regmap),
++				     "failed to init CCI\n");
++
++	s5k3l6xx->mclk = devm_v4l2_sensor_clk_get(s5k3l6xx->dev, NULL);
++	if (IS_ERR(s5k3l6xx->mclk))
++		return dev_err_probe(s5k3l6xx->dev, PTR_ERR(s5k3l6xx->mclk),
++				     "failed to get MCLK clock\n");
++
++	freq = clk_get_rate(s5k3l6xx->mclk);
++	if (freq != S5K3L6XX_MCLK_FREQ)
++		return dev_err_probe(s5k3l6xx->dev, -EINVAL,
++				     "MCLK clock frequency %lu is not supported\n",
++				     freq);
++
++	ret = s5k3l6xx_check_hwcfg(s5k3l6xx);
++	if (ret)
++		return dev_err_probe(s5k3l6xx->dev, ret,
++				     "failed to check HW configuration\n");
++
++	s5k3l6xx->reset_gpio = devm_gpiod_get_optional(s5k3l6xx->dev, "reset",
++						       GPIOD_OUT_HIGH);
++	if (IS_ERR(s5k3l6xx->reset_gpio))
++		return dev_err_probe(s5k3l6xx->dev,
++				     PTR_ERR(s5k3l6xx->reset_gpio),
++				     "cannot get reset GPIO\n");
++
++	for (i = 0; i < S5K3L6XX_NUM_SUPPLIES; i++)
++		s5k3l6xx->supplies[i].supply = s5k3l6xx_supply_names[i];
++
++	ret = devm_regulator_bulk_get(s5k3l6xx->dev, S5K3L6XX_NUM_SUPPLIES,
++				      s5k3l6xx->supplies);
++	if (ret)
++		return dev_err_probe(s5k3l6xx->dev, ret,
++				     "failed to get supply regulators\n");
++
++	/* The sensor must be powered on to read the CHIP_ID register */
++	ret = s5k3l6xx_power_on(s5k3l6xx->dev);
++	if (ret)
++		return ret;
++
++	ret = s5k3l6xx_identify_sensor(s5k3l6xx);
++	if (ret)
++		goto power_off;
++
++	s5k3l6xx->mode = &s5k3l6xx_supported_modes[0];
++	ret = s5k3l6xx_init_controls(s5k3l6xx);
++	if (ret) {
++		dev_err_probe(s5k3l6xx->dev, ret, "failed to init controls\n");
++		goto power_off;
++	}
++
++	s5k3l6xx->sd.state_lock = s5k3l6xx->ctrl_handler.lock;
++	s5k3l6xx->sd.internal_ops = &s5k3l6xx_internal_ops;
++	s5k3l6xx->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s5k3l6xx->sd.entity.ops = &s5k3l6xx_subdev_entity_ops;
++	s5k3l6xx->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	s5k3l6xx->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = media_entity_pads_init(&s5k3l6xx->sd.entity, 1, &s5k3l6xx->pad);
++	if (ret) {
++		dev_err_probe(s5k3l6xx->dev, ret,
++			      "failed to init media entity pads\n");
++		goto v4l2_ctrl_handler_free;
++	}
++
++	ret = v4l2_subdev_init_finalize(&s5k3l6xx->sd);
++	if (ret < 0) {
++		dev_err_probe(s5k3l6xx->dev, ret,
++			      "failed to init the subdev state\n");
++		goto media_entity_cleanup;
++	}
++
++	pm_runtime_set_active(s5k3l6xx->dev);
++	pm_runtime_enable(s5k3l6xx->dev);
++
++	ret = v4l2_async_register_subdev_sensor(&s5k3l6xx->sd);
++	if (ret < 0) {
++		dev_err_probe(s5k3l6xx->dev, ret,
++			      "failed to register V4L2 subdev\n");
++		goto subdev_cleanup;
++	}
++
++	pm_runtime_idle(s5k3l6xx->dev);
++
++	return 0;
++
++subdev_cleanup:
++	v4l2_subdev_cleanup(&s5k3l6xx->sd);
++	pm_runtime_disable(s5k3l6xx->dev);
++	pm_runtime_set_suspended(s5k3l6xx->dev);
++
++media_entity_cleanup:
++	media_entity_cleanup(&s5k3l6xx->sd.entity);
++
++v4l2_ctrl_handler_free:
++	v4l2_ctrl_handler_free(s5k3l6xx->sd.ctrl_handler);
++
++power_off:
++	s5k3l6xx_power_off(s5k3l6xx->dev);
++
++	return ret;
++}
++
++static void s5k3l6xx_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct s5k3l6xx *s5k3l6xx = to_s5k3l6xx(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++	pm_runtime_disable(s5k3l6xx->dev);
++
++	if (!pm_runtime_status_suspended(s5k3l6xx->dev)) {
++		s5k3l6xx_power_off(s5k3l6xx->dev);
++		pm_runtime_set_suspended(s5k3l6xx->dev);
++	}
++}
++
++static const struct dev_pm_ops s5k3l6xx_pm_ops = {
++	SET_RUNTIME_PM_OPS(s5k3l6xx_power_off, s5k3l6xx_power_on, NULL)
++};
++
++static const struct of_device_id s5k3l6xx_of_match[] = {
++	{ .compatible = "samsung,s5k3l6xx" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, s5k3l6xx_of_match);
++
++static struct i2c_driver s5k3l6xx_i2c_driver = {
++	.driver = {
++		.name = "s5k3l6xx",
++		.pm = &s5k3l6xx_pm_ops,
++		.of_match_table = s5k3l6xx_of_match,
++	},
++	.probe = s5k3l6xx_probe,
++	.remove = s5k3l6xx_remove,
++};
++
++module_i2c_driver(s5k3l6xx_i2c_driver);
++
++MODULE_AUTHOR("TheOverthinkerDev");
++MODULE_DESCRIPTION("Samsung S5K3L6XX image sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.56.0.windows.4
+

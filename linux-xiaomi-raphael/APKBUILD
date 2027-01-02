@@ -3,7 +3,7 @@
 maintainer="GengWei1997 <gw19970326@gmail.com>"
 pkgname=linux-xiaomi-raphael
 pkgver=7.4
-pkgrel=6
+pkgrel=7
 pkgdesc="Mainline Linux for the Xiaomi Redmi K20 Pro"
 arch="aarch64"
 _carch="arm64"
@@ -80,6 +80,8 @@ source="
 	0006-media-v4l2-async-power-a-lens-together-with-its-sensor.patch
 	0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
 	0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
+	0009-media-i2c-add-a-driver-for-the-samsung-s5k3l6xx-image-sensor.patch
+	0010-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-ultrawide-camera.patch
 "
 builddir="$srcdir/linux-$_commit"
 
@@ -129,7 +131,7 @@ package() {
 }
 
 sha512sums="
-32d3d0d796f8d32651e084430a162ac1b144db8b90c5592e03757cdddb59ab44d2b00f1efc669af02e8978030a2fc168dbf30d9e8918dcf9a6e438a582d60ca4  config-xiaomi-raphael.aarch64
+310b2dd97a80cb1424232ef81e97bfcbae70b95ed293b8d348b8a5d989e749f123c4cfa1b824a0d003c8ae91ed1bf830c3211c012bb9f3b03ca172208ce3f203  config-xiaomi-raphael.aarch64
 67ca90755241f197f4acbbca7767bac47323ff3b74d55d393c11ed8216f2c7112ca205aaba5512d53f5c41911aa0e8b4043570cc98e55a85cb541e552d08ffc0  linux-xiaomi-raphael-d7b78c310a483cc6cfe061b90bbab41c277c9b83.tar.gz
 91b867e542c25382d07c4aaae459b0cda0b945c58fcfc11244b5f2d6b1a05b8e0b0be40e9ccaf3d84e6ed5585fcc7fdc49c0ca703f9e2eab6ed5142b4df792d6  0001-media-qcom-camss-add-sm8150-support.patch
 09012ec50d3200b0bddf814511a4c02de6fcb7fc59dbc8ce790e51bdadfc7418c01462f9c8a9b4fdf1941ec0eb194cb46e2f108be7c30b49876c455c6e8bc659  0002-arm64-dts-qcom-sm8150-add-cci-and-camss.patch
@@ -139,4 +141,6 @@ dc41f25af76c9ca719482dfcf626c46585214dfb8b8455364a8d15dae0a5e2750ef48bf3d75f8983
 20d23e52b8f2b603283cb366765463be00c7ccd8139e199e2b66cc89eb5fb42d4be66d6b144d2858a735d902464c3b27ed8da64545d154ac541adc233ed93198  0006-media-v4l2-async-power-a-lens-together-with-its-sensor.patch
 c1202b2ab83641b6ae593983d135d2c042d82b8611e797802678e8f25d0e91406b62f13c3e6c030493274e6a78f418d24587c05397387eed5cb705cae9a3c7a6  0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
 c6e53bc1cce61a1805d9e5fda4c8d9d9b01748e127bc4a3a93a1b146e2dc10be4df60a38274fb256d0773b0dd9dd6643fea6df27771ed1ecb9f8c799dc192acd  0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
+2c32763a89f54e06a85efb9dfd4bd5b95199424cab0e76fc83d178a75052f98f75877074b28f765409331b5acaa132b0def096943a56a42fcd8263e27a016301  0009-media-i2c-add-a-driver-for-the-samsung-s5k3l6xx-image-sensor.patch
+ca9d5b3a1065e54a3e0a3be2f79446bd3962147b0a7c31e0bff836dcdc969a96695164c088bb0984bfe13b8c25b4f3243449ad038b02ab04732a3d1d31b67516  0010-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-ultrawide-camera.patch
 "
