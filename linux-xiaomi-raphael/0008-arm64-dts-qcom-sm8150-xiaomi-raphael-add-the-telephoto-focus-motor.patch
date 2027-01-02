@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:07:29 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-raphael: Add the
+ telephoto focus motor
+
+The telephoto lens is moved by a Dongwoon DW9763 at address 0x0e on the
+sensor's CCI bus, powered by a 2.8 V regulator that gpio84 enables.  The
+supply, the address, the start sequence and the range of 400 steps from 180
+come from the vendor device tree and the vendor sensor module data, which
+are the same for both module makers.
+
+Register map and reset values are those of the DW9768.  Driven from user
+space on the phone, the contrast of an object 1 to 2 m away rose from 18
+with the motor off to 46 at position 380 and fell to 16 at 580, alike in
+both directions.
+---
+ .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 54 +++++++++++++++++--
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+index 1a3c5f8..90e84a5 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+@@ -220,6 +220,24 @@
+ 		pinctrl-0 = <&cam_tele_dvdd_en_default>;
+ 		pinctrl-names = "default";
+ 	};
++
++	/* Telephoto focus motor, the second "actuator_regulator" of the vendor */
++	cam_tele_vaf: regulator-cam-tele-vaf {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_tele_vaf";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++
++		/* Ramp 100 us; the chip was only ever spoken to after 2 ms */
++		gpio = <&tlmm 84 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++
++		vin-supply = <&vreg_bob>;
++
++		pinctrl-0 = <&cam_tele_vaf_en_default>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &apps_rsc {
+@@ -730,8 +748,9 @@
+ 
+ 	/*
+ 	 * Camera pins, 2 mA and no bias as in the vendor tree.  gpio14 is
+-	 * MCLK1 and gpio30 the reset of the telephoto sensor; gpio93 and
+-	 * gpio97 enable its digital core regulator and the shared I/O rail.
++	 * MCLK1 and gpio30 the reset of the telephoto sensor; gpio93, gpio84
++	 * and gpio97 enable its digital core regulator, the supply of its
++	 * focus motor and the shared I/O rail.
+ 	 */
+ 	cam_mclk1_default: cam-mclk1-default-state {
+ 		pins = "gpio14";
+@@ -754,6 +773,13 @@
+ 		bias-disable;
+ 	};
+ 
++	cam_tele_vaf_en_default: cam-tele-vaf-en-default-state {
++		pins = "gpio84";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_vio_en_default: cam-vio-en-default-state {
+ 		pins = "gpio97";
+ 		function = "gpio";
+@@ -930,15 +956,32 @@
+  *
+  * The vendor power-up sequence for the telephoto is L17A (3.1 V), BOB, the
+  * I/O rail, the digital core, MCLK, then reset released.  L17A is fed from
+- * BOB, so naming it as the analog supply turns both on.  The lens actuator
+- * (DW9763, supply switched by gpio84) is not described: the lens stays at
+- * its rest position.
++ * BOB, so naming it as the analog supply turns both on.
++ *
++ * Its lens is moved by a Dongwoon DW9763.  The registers, their reset values
++ * and the vendor's start sequence are those of the DW9768, and the phone's
++ * chip was driven that way before it was described here.  The vendor moves
++ * it over 400 steps from 180 (far) to 580 (near).
+  */
+ &cci0 {
+ 	status = "okay";
+ };
+ 
+ &cci0_i2c1 {
++	cam_tele_lens: camera-lens@e {
++		compatible = "dongwoon,dw9768";
++		reg = <0x0e>;
++
++		vin-supply = <&cam_vio_1p8>;
++		vdd-supply = <&cam_tele_vaf>;
++
++		dongwoon,aac-mode = <3>;
++		dongwoon,aac-timing = <2>;
++		dongwoon,clock-presc = <0>;
++		dongwoon,focus-range = <180 580>;
++		dongwoon,focus-default = <380>;
++	};
++
+ 	camera@36 {
+ 		compatible = "ovti,ov8856";
+ 		reg = <0x36>;
+@@ -957,6 +1000,7 @@
+ 		pinctrl-0 = <&cam_mclk1_default &cam_tele_reset_default>;
+ 		pinctrl-names = "default";
+ 
++		lens-focus = <&cam_tele_lens>;
+ 		orientation = <1>;
+ 		rotation = <270>;
+ 
+-- 
+2.56.0.windows.4
+
