@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 17:45:00 +0700
+Subject: [PATCH] media: i2c: ov8856: Keep the bus format on a query
+
+The sensor can send SBGGR10 or SGRBG10 in every mode, and set_fmt stores
+the order the caller asked for.  get_fmt for the active format goes through
+the same helper, but with the code of a structure that is normally zeroed.
+The helper does not know that code, so it falls back to the default of the
+mode and stores it.  A query thus changes the format of the sensor.
+
+Link validation queries the format right before a stream starts.  In the two
+modes that default to SGRBG10, 3280x2464 and 1640x1232, a pipeline set up
+for SBGGR10 therefore fails with -EPIPE.  libcamera does that by default.
+
+Store the order only when the active format is set.  A try format no longer
+changes it either.
+
+Seen on a Redmi K20 Pro with four data lanes: in both modes a query after
+set_fmt(SBGGR10) returned SGRBG10, and writing the offset the driver uses
+for SBGGR10 (0x3813 = 0x02) made the colour bars come out in that order.
+---
+ drivers/media/i2c/ov8856.c | 37 +++++++++++++++++++++++--------------
+ 1 file changed, 23 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/media/i2c/ov8856.c b/drivers/media/i2c/ov8856.c
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -1976,21 +1976,24 @@ err_ctrl_handler_free:
+ 	return ret;
+ }
+ 
+-static void ov8856_update_pad_format(struct ov8856 *ov8856,
+-				     const struct ov8856_mode *mode,
+-				     struct v4l2_mbus_framefmt *fmt)
++static u32 ov8856_find_mbus_index(const struct ov8856_mode *mode, u32 code)
+ {
+-	int index;
++	u32 index;
++
++	for (index = 0; index < ARRAY_SIZE(ov8856_mbus_codes); ++index)
++		if (ov8856_mbus_codes[index] == code)
++			return index;
++
++	return mode->default_mbus_index;
++}
+ 
++static void ov8856_update_pad_format(const struct ov8856_mode *mode,
++				     u32 mbus_index,
++				     struct v4l2_mbus_framefmt *fmt)
++{
+ 	fmt->width = mode->width;
+ 	fmt->height = mode->height;
+-	for (index = 0; index < ARRAY_SIZE(ov8856_mbus_codes); ++index)
+-		if (ov8856_mbus_codes[index] == fmt->code)
+-			break;
+-	if (index == ARRAY_SIZE(ov8856_mbus_codes))
+-		index = mode->default_mbus_index;
+-	fmt->code = ov8856_mbus_codes[index];
+-	ov8856->cur_mbus_index = index;
++	fmt->code = ov8856_mbus_codes[mbus_index];
+ 	fmt->field = V4L2_FIELD_NONE;
+ }
+ 
+@@ -2133,18 +2136,22 @@ static int ov8856_set_format(struct v4l2
+ 	struct ov8856 *ov8856 = to_ov8856(sd);
+ 	const struct ov8856_mode *mode;
+ 	s32 vblank_def, h_blank;
++	u32 mbus_index;
+ 
+ 	mode = v4l2_find_nearest_size(ov8856->priv_lane->supported_modes,
+ 				      ov8856->modes_size,
+ 				      width, height, fmt->format.width,
+ 				      fmt->format.height);
+ 
++	mbus_index = ov8856_find_mbus_index(mode, fmt->format.code);
++
+ 	mutex_lock(&ov8856->mutex);
+-	ov8856_update_pad_format(ov8856, mode, &fmt->format);
++	ov8856_update_pad_format(mode, mbus_index, &fmt->format);
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
+ 	} else {
+ 		ov8856->cur_mode = mode;
++		ov8856->cur_mbus_index = mbus_index;
+ 		__v4l2_ctrl_s_ctrl(ov8856->link_freq, mode->link_freq_index);
+ 		__v4l2_ctrl_s_ctrl_int64(ov8856->pixel_rate,
+ 					 to_rate(ov8856->priv_lane->link_freq_menu_items,
+@@ -2183,7 +2190,8 @@ static int ov8856_get_format(struct v4l2
+ 		fmt->format = *v4l2_subdev_state_get_format(sd_state,
+ 							    fmt->pad);
+ 	else
+-		ov8856_update_pad_format(ov8856, ov8856->cur_mode, &fmt->format);
++		ov8856_update_pad_format(ov8856->cur_mode,
++					 ov8856->cur_mbus_index, &fmt->format);
+ 
+ 	mutex_unlock(&ov8856->mutex);
+ 
+@@ -2229,9 +2237,10 @@ static int ov8856_enum_frame_size(struct
+ static int ov8856_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+ 	struct ov8856 *ov8856 = to_ov8856(sd);
++	const struct ov8856_mode *mode = &ov8856->priv_lane->supported_modes[0];
+ 
+ 	mutex_lock(&ov8856->mutex);
+-	ov8856_update_pad_format(ov8856, &ov8856->priv_lane->supported_modes[0],
++	ov8856_update_pad_format(mode, mode->default_mbus_index,
+ 				 v4l2_subdev_state_get_format(fh->state, 0));
+ 	mutex_unlock(&ov8856->mutex);
+ 

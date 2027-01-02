@@ -3,7 +3,7 @@
 maintainer="GengWei1997 <gw19970326@gmail.com>"
 pkgname=linux-xiaomi-raphael
 pkgver=7.4
-pkgrel=3
+pkgrel=4
 pkgdesc="Mainline Linux for the Xiaomi Redmi K20 Pro"
 arch="aarch64"
 _carch="arm64"
@@ -70,6 +70,7 @@ source="
 	0002-arm64-dts-qcom-sm8150-add-cci-and-camss.patch
 	0003-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-camera.patch
 	0004-arm64-dts-qcom-sm8150-vote-nominal-for-the-camera-clocks.patch
+	0005-media-i2c-ov8856-keep-the-bus-format-on-a-query.patch
 "
 builddir="$srcdir/linux-$_commit"
 
@@ -125,4 +126,5 @@ ea5663857a941d5820330c8de1658df36403a5c50cf299ecea994844f01fa58d68713a1f5403ca2c
 09012ec50d3200b0bddf814511a4c02de6fcb7fc59dbc8ce790e51bdadfc7418c01462f9c8a9b4fdf1941ec0eb194cb46e2f108be7c30b49876c455c6e8bc659  0002-arm64-dts-qcom-sm8150-add-cci-and-camss.patch
 202792e98b799442d17923a3b710b7651af681a0189fffee61b1291ba7f588a1a5e0173ae26785dd8dc41b7263b085bb8d8a23760efbaecee4ed00471a5c5d9d  0003-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-camera.patch
 03c7448453ccb5b49618279e762031205673a081810e569150c8e0c8b1282fbc47379cdf44fa537a479d5ff49859feb6392215075cd5f8a6eaac3ce0a2097a47  0004-arm64-dts-qcom-sm8150-vote-nominal-for-the-camera-clocks.patch
+dc41f25af76c9ca719482dfcf626c46585214dfb8b8455364a8d15dae0a5e2750ef48bf3d75f898309e36f50b08ab5350bbfaccd00a9bd1065a872905f8362ed  0005-media-i2c-ov8856-keep-the-bus-format-on-a-query.patch
 "
