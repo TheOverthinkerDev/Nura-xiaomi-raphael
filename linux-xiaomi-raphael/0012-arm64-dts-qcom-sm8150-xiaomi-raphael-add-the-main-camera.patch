@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:59:55 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-raphael: Add the main
+ camera
+
+The 48 MP main camera is a Sony IMX586 on CCI0 master 0, CSIPHY0 and MCLK0,
+with its reset on gpio28 and its digital core regulator on gpio90.  Pins,
+rails and their order, pauses, the 19.2 MHz clock and the lane rate come from
+the vendor device tree and the vendor sensor module data, which are the same
+for both module makers.
+
+The vendor names one rail more than for the telephoto: S5A.  It is also the
+input of four LDOs that the rest of the phone runs on, so the sensor only
+counts as one more user of it; no voltage is asked for.
+
+The sensor names the camera power domain because MCLK does not start without
+it, as seen on this phone with MCLK1.
+
+CAMSS creates its video devices once every sensor described here has probed.
+From now on the other cameras therefore need this sensor and its driver too.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 134 +++++++++++++++---
+ 1 file changed, 113 insertions(+), 21 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+index c1cc3de..7993571 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+@@ -206,6 +206,24 @@
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * Main camera (IMX586) digital core, the vendor's CAMW_VDIG_EN.  The
++	 * vendor gives no delay of its own for it; the sensor driver runs the
++	 * clock for 10 ms before it releases reset.
++	 */
++	cam_main_dvdd: regulator-cam-main-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_main_dvdd";
++
++		gpio = <&tlmm 90 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++
++		vin-supply = <&vreg_s8c_1p3>;
++
++		pinctrl-0 = <&cam_main_dvdd_en_default>;
++		pinctrl-names = "default";
++	};
++
+ 	/* Telephoto (OV8856) digital core, the vendor's CAMT_VDIG_EN */
+ 	cam_tele_dvdd: regulator-cam-tele-dvdd {
+ 		compatible = "regulator-fixed";
+@@ -764,13 +782,36 @@
+ 	gpio-reserved-ranges = <0 4>, <126 4>;
+ 
+ 	/*
+-	 * Camera pins, 2 mA and no bias as in the vendor tree.  gpio14 is
+-	 * MCLK1 and gpio30 the reset of the telephoto sensor; gpio93, gpio84
+-	 * and gpio97 enable its digital core regulator, the supply of its
+-	 * focus motor and the shared I/O rail.  For the ultrawide sensor the
+-	 * clock is MCLK3 on gpio16, the reset gpio23 and the digital core
+-	 * gpio34.
++	 * Camera pins, 2 mA and no bias as in the vendor tree.
++	 *
++	 *                 MCLK          reset   digital core  focus motor
++	 *   main          gpio13 (0)    gpio28  gpio90        -
++	 *   telephoto     gpio14 (1)    gpio30  gpio93        gpio84
++	 *   ultrawide     gpio16 (3)    gpio23  gpio34        -
++	 *
++	 * gpio97 enables the shared I/O rail.
+ 	 */
++	cam_mclk0_default: cam-mclk0-default-state {
++		pins = "gpio13";
++		function = "cam_mclk";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_main_reset_default: cam-main-reset-default-state {
++		pins = "gpio28";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_main_dvdd_en_default: cam-main-dvdd-en-default-state {
++		pins = "gpio90";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_mclk1_default: cam-mclk1-default-state {
+ 		pins = "gpio14";
+ 		function = "cam_mclk";
+@@ -976,10 +1017,11 @@
+ };
+ 
+ /*
+- * Cameras.  The phone has four sensors.  Described here are the 8 MP
+- * telephoto, whose OV8856 has a mainline driver with the 19.2 MHz clock and
+- * 4-lane modes of the vendor sensor module data (3264x2448 RAW10, 720 Mbps
+- * per lane), and the 13 MP ultrawide, an S5K3L6.
++ * Cameras.  The phone has four sensors; this describes three of them, the
++ * 48 MP main camera, the 8 MP telephoto and the 13 MP ultrawide.  All run
++ * from a 19.2 MHz clock and send RAW10 over four lanes, as the vendor sensor
++ * module data has it: the IMX586 4000x3000 binned at 1148.8 Mbps per lane,
++ * the OV8856 3264x2448 at 720 Mbps, the S5K3L6 4208x3120 at 1203.2 Mbps.
+  *
+  * From the vendor tree and sensor module data:
+  *
+@@ -989,24 +1031,66 @@
+  *   front  S5K3T2     CCI0 master 0 0x56  1       2, gpio15  12     95
+  *   ultra  S5K3L6     CCI1 master 0 0x10  3       3, gpio16  23     34
+  *
+- * All four use 4 data lanes in order and a 19.2 MHz clock.  The other two
+- * have no mainline driver yet and are left undescribed, so their supplies
+- * stay off.  The front sensor sits on the motorised pop-up (DRV8846 and an
+- * AK09970 hall sensor), which nothing drives here.
++ * All four use 4 data lanes in order and a 19.2 MHz clock.  The front one
++ * has no mainline driver yet and is left undescribed, so its supplies stay
++ * off.  It sits on the motorised pop-up (DRV8846 and an AK09970 hall sensor),
++ * which nothing drives here.
+  *
+- * The vendor power-up sequence for both sensors is L17A (3.1 V), BOB, the
+- * I/O rail, the digital core, MCLK, then reset released.  L17A is fed from
+- * BOB, so naming it as the analog supply turns both on.
++ * The vendor power-up sequence for the telephoto and the ultrawide is L17A
++ * (3.1 V), BOB, the I/O rail, the digital core, MCLK, then reset released.
++ * L17A is fed from BOB, so naming it as the analog supply turns both on.
+  *
+- * Its lens is moved by a Dongwoon DW9763.  The registers, their reset values
+- * and the vendor's start sequence are those of the DW9768, and the phone's
+- * chip was driven that way before it was described here.  The vendor moves
+- * it over 400 steps from 180 (far) to 580 (near).
++ * The telephoto lens is moved by a Dongwoon DW9763.  The registers, their
++ * reset values and the vendor's start sequence are those of the DW9768, and
++ * the phone's chip was driven that way before it was described here.  The
++ * vendor moves it over 400 steps from 180 (far) to 580 (near).
++ *
++ * The power-up sequence of the main camera is L17A, 5 ms, BOB, S5A, the
++ * digital core, the I/O rail, MCLK for 10 ms, then reset released.  S5A must
++ * only ever be switched, never set to a voltage: it is also the input of
++ * L7A, L12A, L14A and L15A, which supply Wi-Fi, Bluetooth, the USB PHYs and
++ * the I/O of the panel among others.
+  */
+ &cci0 {
+ 	status = "okay";
+ };
+ 
++&cci0_i2c0 {
++	camera@1a {
++		compatible = "sony,imx586";
++		reg = <0x1a>;
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		/* MCLK0 only runs while this domain is on */
++		power-domains = <&camcc TITAN_TOP_GDSC>;
++
++		reset-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
++
++		/* Listed, and switched on by the driver, in the vendor's order */
++		avdd-supply = <&vreg_l17a_3p1>;
++		avdd2-supply = <&vreg_s5a_2p0>;
++		dvdd-supply = <&cam_main_dvdd>;
++		dovdd-supply = <&cam_vio_1p8>;
++
++		pinctrl-0 = <&cam_mclk0_default &cam_main_reset_default>;
++		pinctrl-names = "default";
++
++		orientation = <1>;
++		rotation = <270>;
++
++		port {
++			imx586_ep: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <574400000>;
++				remote-endpoint = <&csiphy0_ep>;
++			};
++		};
++	};
++};
++
+ &cci0_i2c1 {
+ 	cam_tele_lens: camera-lens@e {
+ 		compatible = "dongwoon,dw9768";
+@@ -1113,6 +1197,14 @@
+ 	status = "okay";
+ 
+ 	ports {
++		port@0 {
++			csiphy0_ep: endpoint {
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&imx586_ep>;
++			};
++		};
++
+ 		port@2 {
+ 			csiphy2_ep: endpoint {
+ 				clock-lanes = <7>;
+-- 
+2.56.0.windows.4
+

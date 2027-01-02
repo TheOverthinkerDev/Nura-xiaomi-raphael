@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:59:55 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-raphael: Add the main
+ focus motor
+
+The lens of the main camera is moved by a Dongwoon DW9763 like that of the
+telephoto, here at address 0x0c on the sensor's CCI bus and powered by a
+2.8 V regulator that gpio83 enables.  The module data of both makers give it
+the start sequence and the range of the telephoto's motor: 400 steps from
+180, analogue actuator control mode 3, timing 2, clock prescaler 0.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 45 ++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+index 7993571..11d94a3 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+@@ -224,6 +224,24 @@
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/* Main camera focus motor, the first "actuator_regulator" of the vendor */
++	cam_main_vaf: regulator-cam-main-vaf {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_main_vaf";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++
++		/* Ramp 100 us, then the vendor waits 1 ms; 2 ms as for the other */
++		gpio = <&tlmm 83 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++
++		vin-supply = <&vreg_bob>;
++
++		pinctrl-0 = <&cam_main_vaf_en_default>;
++		pinctrl-names = "default";
++	};
++
+ 	/* Telephoto (OV8856) digital core, the vendor's CAMT_VDIG_EN */
+ 	cam_tele_dvdd: regulator-cam-tele-dvdd {
+ 		compatible = "regulator-fixed";
+@@ -785,7 +803,7 @@
+ 	 * Camera pins, 2 mA and no bias as in the vendor tree.
+ 	 *
+ 	 *                 MCLK          reset   digital core  focus motor
+-	 *   main          gpio13 (0)    gpio28  gpio90        -
++	 *   main          gpio13 (0)    gpio28  gpio90        gpio83
+ 	 *   telephoto     gpio14 (1)    gpio30  gpio93        gpio84
+ 	 *   ultrawide     gpio16 (3)    gpio23  gpio34        -
+ 	 *
+@@ -812,6 +830,13 @@
+ 		bias-disable;
+ 	};
+ 
++	cam_main_vaf_en_default: cam-main-vaf-en-default-state {
++		pins = "gpio83";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_mclk1_default: cam-mclk1-default-state {
+ 		pins = "gpio14";
+ 		function = "cam_mclk";
+@@ -1050,12 +1075,29 @@
+  * only ever be switched, never set to a voltage: it is also the input of
+  * L7A, L12A, L14A and L15A, which supply Wi-Fi, Bluetooth, the USB PHYs and
+  * the I/O of the panel among others.
++ *
++ * Its lens has the same motor as the telephoto, at another address.  Start
++ * sequence, range and timing are equal in the module data of both makers.
+  */
+ &cci0 {
+ 	status = "okay";
+ };
+ 
+ &cci0_i2c0 {
++	cam_main_lens: camera-lens@c {
++		compatible = "dongwoon,dw9768";
++		reg = <0x0c>;
++
++		vin-supply = <&cam_vio_1p8>;
++		vdd-supply = <&cam_main_vaf>;
++
++		dongwoon,aac-mode = <3>;
++		dongwoon,aac-timing = <2>;
++		dongwoon,clock-presc = <0>;
++		dongwoon,focus-range = <180 580>;
++		dongwoon,focus-default = <380>;
++	};
++
+ 	camera@1a {
+ 		compatible = "sony,imx586";
+ 		reg = <0x1a>;
+@@ -1078,6 +1120,7 @@
+ 		pinctrl-0 = <&cam_mclk0_default &cam_main_reset_default>;
+ 		pinctrl-names = "default";
+ 
++		lens-focus = <&cam_main_lens>;
+ 		orientation = <1>;
+ 		rotation = <270>;
+ 
+-- 
+2.56.0.windows.4
+

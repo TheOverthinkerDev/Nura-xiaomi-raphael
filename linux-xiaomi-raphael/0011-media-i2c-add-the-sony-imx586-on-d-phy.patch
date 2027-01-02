@@ -1,0 +1,985 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:59:46 +0700
+Subject: [PATCH] media: i2c: Add a driver for the Sony IMX586 on D-PHY
+
+The IMX586 is a 48 MP quad Bayer sensor.  Support its 4000x3000 mode, 2x2
+binned from the whole array at 30 frames per second, as RAW10 over four
+D-PHY lanes from a 19.2 MHz clock.
+
+The code follows the driver Timo wrote for the OnePlus 8 Pro, which runs the
+sensor over three C-PHY trios:
+https://github.com/darknagel/oneplus-instantnoodlep-nura-unofficial
+(kernel-patches/0043, GPL-2.0).  Changed against it: D-PHY, one mode without
+the code to switch modes, supplies enabled one by one in a fixed order with
+the pauses of the vendor instead of all at once, runtime PM set up before the
+sensor is registered, and the operations of this kernel version.
+
+The register tables are imx586_linear_10bit_global_regs and
+imx586_linear_10bit_4000x3000_30fps_nopd_regs of Rockchip's driver:
+https://github.com/rockchip-linux/kernel (drivers/media/i2c/imx586.c,
+GPL-2.0), made for 24 MHz.  Changed against them:
+
+  0x0136:7  0x1800 -> 0x1333         external clock
+  0x0305:7  4, 344 -> 2, 215         pixel PLL, 2064 MHz as before
+  0x030d:f  3, 287 -> 6, 718         link PLL, 2296 -> 2297.6 MHz
+  0x3e37    1 -> 0, 0x3e3b = 0 new   no phase detection data on the link,
+                                     as in the other GPL drivers
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/i2c/Kconfig  |  10 +
+ drivers/media/i2c/Makefile |   1 +
+ drivers/media/i2c/imx586.c | 905 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 916 insertions(+)
+ create mode 100644 drivers/media/i2c/imx586.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 11c3025..8c044d9 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -321,6 +321,16 @@ config VIDEO_IMX576
+           To compile this driver as a module, choose M here: the
+           module will be called imx576.
+ 
++config VIDEO_IMX586
++	tristate "Sony IMX586 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Sony
++	  IMX586 camera, connected by four D-PHY data lanes.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called imx586.
++
+ config VIDEO_IMX678
+ 	tristate "Sony IMX678 sensor support"
+ 	depends on GPIOLIB
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 59e31af..769abb2 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -64,6 +64,7 @@ obj-$(CONFIG_VIDEO_IMX412) += imx412.o
+ obj-$(CONFIG_VIDEO_IMX415) += imx415.o
+ obj-$(CONFIG_VIDEO_IMX471) += imx471.o
+ obj-$(CONFIG_VIDEO_IMX576) += imx576.o
++obj-$(CONFIG_VIDEO_IMX586) += imx586.o
+ obj-$(CONFIG_VIDEO_IMX678) += imx678.o
+ obj-$(CONFIG_VIDEO_IR_I2C) += ir-kbd-i2c.o
+ obj-$(CONFIG_VIDEO_ISL7998X) += isl7998x.o
+diff --git a/drivers/media/i2c/imx586.c b/drivers/media/i2c/imx586.c
+new file mode 100644
+index 0000000..796b49d
+--- /dev/null
++++ b/drivers/media/i2c/imx586.c
+@@ -0,0 +1,905 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sony IMX586 image sensor driver, D-PHY with four data lanes
++ *
++ * Copyright (C) 2017 Rockchip Electronics Co., Ltd.
++ *
++ * The code follows the C-PHY driver that Timo (see MODULE_AUTHOR) wrote for
++ * the ultrawide camera of the OnePlus 8 Pro.  The register tables are those
++ * of Rockchip's driver for a 24 MHz clock, with the clock registers
++ * recomputed for 19.2 MHz and phase detection data switched off.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++
++#define IMX586_MCLK_FREQ		(19200 * HZ_PER_KHZ)
++#define IMX586_DATA_LANES		4
++
++#define IMX586_REG_CHIP_ID		CCI_REG16(0x0016)
++#define IMX586_CHIP_ID			0x0586
++
++#define IMX586_REG_MODE_SELECT		CCI_REG8(0x0100)
++#define IMX586_MODE_STANDBY		0x00
++#define IMX586_MODE_STREAMING		0x01
++
++#define IMX586_REG_EXPOSURE		CCI_REG16(0x0202)
++#define IMX586_EXPOSURE_MIN		4
++#define IMX586_EXPOSURE_STEP		1
++#define IMX586_EXPOSURE_MARGIN		48
++#define IMX586_EXPOSURE_DEFAULT		1000
++
++/*
++ * Analogue gain = 1024 / (1024 - code).  The vendor tables never go below code
++ * 112 (1.12x).  They allow 64x (code 1008) in this mode; stop at the 16x of
++ * code 960, beyond which one step changes the gain by 1.6 to 7 percent.
++ */
++#define IMX586_REG_AGAIN		CCI_REG16(0x0204)
++#define IMX586_AGAIN_MIN		112
++#define IMX586_AGAIN_MAX		960
++#define IMX586_AGAIN_STEP		1
++#define IMX586_AGAIN_DEFAULT		112
++
++#define IMX586_REG_VTS			CCI_REG16(0x0340)
++#define IMX586_VTS_MAX			0xffff
++
++#define IMX586_REG_TEST_PATTERN		CCI_REG16(0x0600)
++
++#define IMX586_NATIVE_WIDTH		8000
++#define IMX586_NATIVE_HEIGHT		6000
++
++/*
++ * The only mode: the whole array, binned 2x2, 30 frames per second.
++ *
++ * The pixel clock comes from the first PLL, the lane rate from the second:
++ *
++ *   19.2 MHz / 2 * 215 = 2064 MHz    / 5 / 4 * 8 pixels = 825.6 Mpixel/s
++ *   19.2 MHz / 6 * 718 = 2297.6 MHz  / 2                = 1148.8 Mbit/s
++ *
++ * 825600000 / (8976 * 3064) = 30.02 frames per second.  The pixel rate is that
++ * of reading the array; the link is slower and uses the horizontal blanking.
++ */
++#define IMX586_WIDTH			4000
++#define IMX586_HEIGHT			3000
++#define IMX586_HTS			8976
++#define IMX586_VTS			3064
++#define IMX586_PIXEL_RATE		825600000
++#define IMX586_LINK_FREQ		574400000
++
++#define to_imx586(_sd)			container_of(_sd, struct imx586, sd)
++
++static const s64 imx586_link_freq_menu[] = {
++	IMX586_LINK_FREQ,
++};
++
++static const char * const imx586_test_pattern_menu[] = {
++	"Disabled",
++	"Solid colour",
++	"Colour bars",
++	"Fade to grey colour bars",
++	"PN9",
++};
++
++/* In the order in which they are switched on */
++enum imx586_supply {
++	IMX586_AVDD,
++	IMX586_AVDD2,
++	IMX586_DVDD,
++	IMX586_DOVDD,
++	IMX586_NUM_SUPPLIES
++};
++
++static const char * const imx586_supply_names[] = {
++	[IMX586_AVDD] = "avdd",		/* Analog power */
++	[IMX586_AVDD2] = "avdd2",	/* Second analog power */
++	[IMX586_DVDD] = "dvdd",		/* Digital core power */
++	[IMX586_DOVDD] = "dovdd",	/* Digital I/O power */
++};
++
++struct imx586 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[IMX586_NUM_SUPPLIES];
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *exposure;
++};
++
++/* Rockchip's common settings, for the 19.2 MHz clock */
++static const struct cci_reg_sequence imx586_init_regs[] = {
++	/* External clock, 19.2 MHz */
++	{ CCI_REG8(0x0136), 0x13 },
++	{ CCI_REG8(0x0137), 0x33 },
++	/* Register version */
++	{ CCI_REG8(0x3c7e), 0x01 },
++	{ CCI_REG8(0x3c7f), 0x08 },
++	/* D-PHY */
++	{ CCI_REG8(0x0111), 0x02 },
++	/* Global settings */
++	{ CCI_REG8(0x380c), 0x00 },
++	{ CCI_REG8(0x3c00), 0x10 },
++	{ CCI_REG8(0x3c01), 0x10 },
++	{ CCI_REG8(0x3c02), 0x10 },
++	{ CCI_REG8(0x3c03), 0x10 },
++	{ CCI_REG8(0x3c04), 0x10 },
++	{ CCI_REG8(0x3c05), 0x01 },
++	{ CCI_REG8(0x3c06), 0x00 },
++	{ CCI_REG8(0x3c07), 0x00 },
++	{ CCI_REG8(0x3c08), 0x03 },
++	{ CCI_REG8(0x3c09), 0xff },
++	{ CCI_REG8(0x3c0a), 0x01 },
++	{ CCI_REG8(0x3c0b), 0x00 },
++	{ CCI_REG8(0x3c0c), 0x00 },
++	{ CCI_REG8(0x3c0d), 0x03 },
++	{ CCI_REG8(0x3c0e), 0xff },
++	{ CCI_REG8(0x3c0f), 0x20 },
++	{ CCI_REG8(0x3f88), 0x00 },
++	{ CCI_REG8(0x3f8e), 0x00 },
++	{ CCI_REG8(0x5282), 0x01 },
++	{ CCI_REG8(0x9004), 0x14 },
++	{ CCI_REG8(0x9200), 0xf4 },
++	{ CCI_REG8(0x9201), 0xa7 },
++	{ CCI_REG8(0x9202), 0xf4 },
++	{ CCI_REG8(0x9203), 0xaa },
++	{ CCI_REG8(0x9204), 0xf4 },
++	{ CCI_REG8(0x9205), 0xad },
++	{ CCI_REG8(0x9206), 0xf4 },
++	{ CCI_REG8(0x9207), 0xb0 },
++	{ CCI_REG8(0x9208), 0xf4 },
++	{ CCI_REG8(0x9209), 0xb3 },
++	{ CCI_REG8(0x920a), 0xb7 },
++	{ CCI_REG8(0x920b), 0x34 },
++	{ CCI_REG8(0x920c), 0xb7 },
++	{ CCI_REG8(0x920d), 0x36 },
++	{ CCI_REG8(0x920e), 0xb7 },
++	{ CCI_REG8(0x920f), 0x37 },
++	{ CCI_REG8(0x9210), 0xb7 },
++	{ CCI_REG8(0x9211), 0x38 },
++	{ CCI_REG8(0x9212), 0xb7 },
++	{ CCI_REG8(0x9213), 0x39 },
++	{ CCI_REG8(0x9214), 0xb7 },
++	{ CCI_REG8(0x9215), 0x3a },
++	{ CCI_REG8(0x9216), 0xb7 },
++	{ CCI_REG8(0x9217), 0x3c },
++	{ CCI_REG8(0x9218), 0xb7 },
++	{ CCI_REG8(0x9219), 0x3d },
++	{ CCI_REG8(0x921a), 0xb7 },
++	{ CCI_REG8(0x921b), 0x3e },
++	{ CCI_REG8(0x921c), 0xb7 },
++	{ CCI_REG8(0x921d), 0x3f },
++	{ CCI_REG8(0x921e), 0x77 },
++	{ CCI_REG8(0x921f), 0x77 },
++	{ CCI_REG8(0x9222), 0xc4 },
++	{ CCI_REG8(0x9223), 0x4b },
++	{ CCI_REG8(0x9224), 0xc4 },
++	{ CCI_REG8(0x9225), 0x4c },
++	{ CCI_REG8(0x9226), 0xc4 },
++	{ CCI_REG8(0x9227), 0x4d },
++	{ CCI_REG8(0x9810), 0x14 },
++	{ CCI_REG8(0x9814), 0x14 },
++	{ CCI_REG8(0x99b2), 0x20 },
++	{ CCI_REG8(0x99b3), 0x0f },
++	{ CCI_REG8(0x99b4), 0x0f },
++	{ CCI_REG8(0x99b5), 0x0f },
++	{ CCI_REG8(0x99b6), 0x0f },
++	{ CCI_REG8(0x99e4), 0x0f },
++	{ CCI_REG8(0x99e5), 0x0f },
++	{ CCI_REG8(0x99e6), 0x0f },
++	{ CCI_REG8(0x99e7), 0x0f },
++	{ CCI_REG8(0x99e8), 0x0f },
++	{ CCI_REG8(0x99e9), 0x0f },
++	{ CCI_REG8(0x99ea), 0x0f },
++	{ CCI_REG8(0x99eb), 0x0f },
++	{ CCI_REG8(0x99ec), 0x0f },
++	{ CCI_REG8(0x99ed), 0x0f },
++	{ CCI_REG8(0xa569), 0x06 },
++	{ CCI_REG8(0xa679), 0x20 },
++	{ CCI_REG8(0xc020), 0x01 },
++	{ CCI_REG8(0xc61d), 0x00 },
++	{ CCI_REG8(0xc625), 0x00 },
++	{ CCI_REG8(0xc638), 0x03 },
++	{ CCI_REG8(0xc63b), 0x01 },
++	{ CCI_REG8(0xe286), 0x31 },
++	{ CCI_REG8(0xe2a6), 0x32 },
++	{ CCI_REG8(0xe2c6), 0x33 },
++	{ CCI_REG8(0xbcf1), 0x00 },
++	/* Image quality */
++	{ CCI_REG8(0x9852), 0x00 },
++	{ CCI_REG8(0x9954), 0x0f },
++	{ CCI_REG8(0xa7ad), 0x01 },
++	{ CCI_REG8(0xa7cb), 0x01 },
++	{ CCI_REG8(0xae09), 0xff },
++	{ CCI_REG8(0xae0a), 0xff },
++	{ CCI_REG8(0xae12), 0x58 },
++	{ CCI_REG8(0xae13), 0x58 },
++	{ CCI_REG8(0xae15), 0x10 },
++	{ CCI_REG8(0xae16), 0x10 },
++	{ CCI_REG8(0xaf05), 0x48 },
++	{ CCI_REG8(0xb07c), 0x02 },
++};
++
++/*
++ * Rockchip's 4000x3000 mode at 30 frames per second, with the clock registers
++ * computed above
++ */
++static const struct cci_reg_sequence imx586_4000x3000_regs[] = {
++	/* RAW10, four lanes */
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x03 },
++	/* Line length, 8976 */
++	{ CCI_REG8(0x0342), 0x23 },
++	{ CCI_REG8(0x0343), 0x10 },
++	/* Frame length, 3064 */
++	{ CCI_REG8(0x0340), 0x0b },
++	{ CCI_REG8(0x0341), 0xf8 },
++	/* Full array, 8000x6000 */
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x1f },
++	{ CCI_REG8(0x0349), 0x3f },
++	{ CCI_REG8(0x034a), 0x17 },
++	{ CCI_REG8(0x034b), 0x6f },
++	/* 2x2 binning */
++	{ CCI_REG8(0x0220), 0x62 },
++	{ CCI_REG8(0x0222), 0x01 },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x0902), 0x08 },
++	{ CCI_REG8(0x3140), 0x00 },
++	{ CCI_REG8(0x3246), 0x81 },
++	{ CCI_REG8(0x3247), 0x81 },
++	{ CCI_REG8(0x3f15), 0x00 },
++	/* No digital crop or scaling */
++	{ CCI_REG8(0x0401), 0x00 },
++	{ CCI_REG8(0x0404), 0x00 },
++	{ CCI_REG8(0x0405), 0x10 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x0f },
++	{ CCI_REG8(0x040d), 0xa0 },
++	{ CCI_REG8(0x040e), 0x0b },
++	{ CCI_REG8(0x040f), 0xb8 },
++	/* Output size, 4000x3000 */
++	{ CCI_REG8(0x034c), 0x0f },
++	{ CCI_REG8(0x034d), 0xa0 },
++	{ CCI_REG8(0x034e), 0x0b },
++	{ CCI_REG8(0x034f), 0xb8 },
++	/* Clocks */
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x04 },
++	{ CCI_REG8(0x0305), 0x02 },
++	{ CCI_REG8(0x0306), 0x00 },
++	{ CCI_REG8(0x0307), 0xd7 },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x06 },
++	{ CCI_REG8(0x030e), 0x02 },
++	{ CCI_REG8(0x030f), 0xce },
++	{ CCI_REG8(0x0310), 0x01 },
++	/* Other settings */
++	{ CCI_REG8(0x3620), 0x00 },
++	{ CCI_REG8(0x3621), 0x00 },
++	{ CCI_REG8(0x3c11), 0x04 },
++	{ CCI_REG8(0x3c12), 0x03 },
++	{ CCI_REG8(0x3c13), 0x2d },
++	{ CCI_REG8(0x3f0c), 0x00 },
++	{ CCI_REG8(0x3f14), 0x00 },
++	{ CCI_REG8(0x3f80), 0x01 },
++	{ CCI_REG8(0x3f81), 0x90 },
++	{ CCI_REG8(0x3f8c), 0x00 },
++	{ CCI_REG8(0x3f8d), 0x14 },
++	{ CCI_REG8(0x3ff8), 0x01 },
++	{ CCI_REG8(0x3ff9), 0x2a },
++	{ CCI_REG8(0x3ffe), 0x00 },
++	{ CCI_REG8(0x3fff), 0x6c },
++	/* Exposure */
++	{ CCI_REG8(0x0202), 0x0b },
++	{ CCI_REG8(0x0203), 0xc4 },
++	{ CCI_REG8(0x0224), 0x01 },
++	{ CCI_REG8(0x0225), 0xf4 },
++	{ CCI_REG8(0x3fe0), 0x01 },
++	{ CCI_REG8(0x3fe1), 0xf4 },
++	/* Gain */
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x70 },
++	{ CCI_REG8(0x0216), 0x00 },
++	{ CCI_REG8(0x0217), 0x70 },
++	{ CCI_REG8(0x0218), 0x01 },
++	{ CCI_REG8(0x0219), 0x00 },
++	{ CCI_REG8(0x020e), 0x01 },
++	{ CCI_REG8(0x020f), 0x00 },
++	{ CCI_REG8(0x0210), 0x01 },
++	{ CCI_REG8(0x0211), 0x00 },
++	{ CCI_REG8(0x0212), 0x01 },
++	{ CCI_REG8(0x0213), 0x00 },
++	{ CCI_REG8(0x0214), 0x01 },
++	{ CCI_REG8(0x0215), 0x00 },
++	{ CCI_REG8(0x3fe2), 0x00 },
++	{ CCI_REG8(0x3fe3), 0x70 },
++	{ CCI_REG8(0x3fe4), 0x01 },
++	{ CCI_REG8(0x3fe5), 0x00 },
++	/* No phase detection data on the link */
++	{ CCI_REG8(0x3e20), 0x01 },
++	{ CCI_REG8(0x3e37), 0x00 },
++	{ CCI_REG8(0x3e3b), 0x00 },
++};
++
++static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct imx586 *imx586 = container_of(ctrl->handler, struct imx586,
++					     ctrl_handler);
++	int ret;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		/* A longer frame allows a longer exposure */
++		ret = __v4l2_ctrl_modify_range(imx586->exposure,
++					       imx586->exposure->minimum,
++					       IMX586_HEIGHT + ctrl->val -
++					       IMX586_EXPOSURE_MARGIN,
++					       imx586->exposure->step,
++					       imx586->exposure->default_value);
++		if (ret)
++			return ret;
++	}
++
++	/* Without power, the value is written when the stream starts */
++	if (pm_runtime_get_if_active(imx586->dev) <= 0)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(imx586->regmap, IMX586_REG_AGAIN,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(imx586->regmap, IMX586_REG_EXPOSURE,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_VBLANK:
++		ret = cci_write(imx586->regmap, IMX586_REG_VTS,
++				ctrl->val + IMX586_HEIGHT, NULL);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = cci_write(imx586->regmap, IMX586_REG_TEST_PATTERN,
++				ctrl->val, NULL);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put_autosuspend(imx586->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops imx586_ctrl_ops = {
++	.s_ctrl = imx586_set_ctrl,
++};
++
++static int imx586_init_controls(struct imx586 *imx586)
++{
++	struct v4l2_ctrl_handler *hdl = &imx586->ctrl_handler;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdl, 9);
++
++	ctrl = v4l2_ctrl_new_int_menu(hdl, &imx586_ctrl_ops, V4L2_CID_LINK_FREQ,
++				      ARRAY_SIZE(imx586_link_freq_menu) - 1, 0,
++				      imx586_link_freq_menu);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	/* The framework makes the pixel rate read-only by itself */
++	v4l2_ctrl_new_std(hdl, &imx586_ctrl_ops, V4L2_CID_PIXEL_RATE,
++			  IMX586_PIXEL_RATE, IMX586_PIXEL_RATE, 1,
++			  IMX586_PIXEL_RATE);
++
++	ctrl = v4l2_ctrl_new_std(hdl, &imx586_ctrl_ops, V4L2_CID_HBLANK,
++				 IMX586_HTS - IMX586_WIDTH,
++				 IMX586_HTS - IMX586_WIDTH, 1,
++				 IMX586_HTS - IMX586_WIDTH);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(hdl, &imx586_ctrl_ops, V4L2_CID_VBLANK,
++			  IMX586_VTS - IMX586_HEIGHT,
++			  IMX586_VTS_MAX - IMX586_HEIGHT, 1,
++			  IMX586_VTS - IMX586_HEIGHT);
++
++	v4l2_ctrl_new_std(hdl, &imx586_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  IMX586_AGAIN_MIN, IMX586_AGAIN_MAX,
++			  IMX586_AGAIN_STEP, IMX586_AGAIN_DEFAULT);
++
++	imx586->exposure = v4l2_ctrl_new_std(hdl, &imx586_ctrl_ops,
++					     V4L2_CID_EXPOSURE,
++					     IMX586_EXPOSURE_MIN,
++					     IMX586_VTS - IMX586_EXPOSURE_MARGIN,
++					     IMX586_EXPOSURE_STEP,
++					     IMX586_EXPOSURE_DEFAULT);
++
++	v4l2_ctrl_new_std_menu_items(hdl, &imx586_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(imx586_test_pattern_menu) - 1,
++				     0, 0, imx586_test_pattern_menu);
++
++	ret = v4l2_fwnode_device_parse(imx586->dev, &props);
++	if (ret)
++		goto error_free_hdl;
++
++	ret = v4l2_ctrl_new_fwnode_properties(hdl, &imx586_ctrl_ops, &props);
++	if (ret)
++		goto error_free_hdl;
++
++	imx586->sd.ctrl_handler = hdl;
++
++	return 0;
++
++error_free_hdl:
++	v4l2_ctrl_handler_free(hdl);
++
++	return ret;
++}
++
++static int imx586_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct imx586 *imx586 = to_imx586(sd);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(imx586->dev);
++	if (ret)
++		return ret;
++
++	ret = cci_multi_reg_write(imx586->regmap, imx586_init_regs,
++				  ARRAY_SIZE(imx586_init_regs), NULL);
++	cci_multi_reg_write(imx586->regmap, imx586_4000x3000_regs,
++			    ARRAY_SIZE(imx586_4000x3000_regs), &ret);
++	if (ret)
++		goto error;
++
++	ret = __v4l2_ctrl_handler_setup(imx586->sd.ctrl_handler);
++	if (ret)
++		goto error;
++
++	ret = cci_write(imx586->regmap, IMX586_REG_MODE_SELECT,
++			IMX586_MODE_STREAMING, NULL);
++	if (ret)
++		goto error;
++
++	return 0;
++
++error:
++	dev_err(imx586->dev, "failed to start streaming: %d\n", ret);
++	pm_runtime_put_autosuspend(imx586->dev);
++
++	return ret;
++}
++
++static int imx586_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct imx586 *imx586 = to_imx586(sd);
++	int ret;
++
++	ret = cci_write(imx586->regmap, IMX586_REG_MODE_SELECT,
++			IMX586_MODE_STANDBY, NULL);
++	if (ret)
++		dev_err(imx586->dev, "failed to stop streaming: %d\n", ret);
++
++	pm_runtime_put_autosuspend(imx586->dev);
++
++	return ret;
++}
++
++/* There is one mode and one format, so whatever is asked for, this is it */
++static int imx586_set_fmt(struct v4l2_subdev *sd,
++			  const struct v4l2_subdev_client_info *ci,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	fmt->format = (struct v4l2_mbus_framefmt) {
++		.code = MEDIA_BUS_FMT_SRGGB10_1X10,
++		.width = IMX586_WIDTH,
++		.height = IMX586_HEIGHT,
++		.field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_RAW,
++		.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT,
++		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
++		.xfer_func = V4L2_XFER_FUNC_NONE,
++	};
++
++	*v4l2_subdev_state_get_format(state, fmt->pad) = fmt->format;
++
++	return 0;
++}
++
++static int imx586_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = { };
++
++	return imx586_set_fmt(sd, NULL, state, &fmt);
++}
++
++static int imx586_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SRGGB10_1X10;
++
++	return 0;
++}
++
++static int imx586_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index > 0 || fse->code != MEDIA_BUS_FMT_SRGGB10_1X10)
++		return -EINVAL;
++
++	fse->min_width = IMX586_WIDTH;
++	fse->max_width = IMX586_WIDTH;
++	fse->min_height = IMX586_HEIGHT;
++	fse->max_height = IMX586_HEIGHT;
++
++	return 0;
++}
++
++static int imx586_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		/* The mode reads the whole array */
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = IMX586_NATIVE_WIDTH;
++		sel->r.height = IMX586_NATIVE_HEIGHT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_subdev_video_ops imx586_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops imx586_pad_ops = {
++	.set_fmt = imx586_set_fmt,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.get_selection = imx586_get_selection,
++	.enum_mbus_code = imx586_enum_mbus_code,
++	.enum_frame_size = imx586_enum_frame_size,
++	.enable_streams = imx586_enable_streams,
++	.disable_streams = imx586_disable_streams,
++};
++
++static const struct v4l2_subdev_ops imx586_subdev_ops = {
++	.video = &imx586_video_ops,
++	.pad = &imx586_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops imx586_internal_ops = {
++	.init_state = imx586_init_state,
++};
++
++static const struct media_entity_operations imx586_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++/*
++ * The order and the pauses are those of the vendor's module data for the main
++ * camera of the Redmi K20 Pro: 5 ms after the first supply, 10 ms of clock
++ * before reset is released, and downwards 2 ms after reset and 20 ms before
++ * the last supply goes.  The bulk functions switch everything at once and
++ * therefore do not fit.
++ */
++static void imx586_disable_supplies(struct imx586 *imx586, int count)
++{
++	while (count--) {
++		if (count == IMX586_AVDD)
++			fsleep(20 * USEC_PER_MSEC);
++
++		regulator_disable(imx586->supplies[count].consumer);
++	}
++}
++
++static int imx586_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct imx586 *imx586 = to_imx586(sd);
++	int i, ret;
++
++	for (i = 0; i < IMX586_NUM_SUPPLIES; i++) {
++		ret = regulator_enable(imx586->supplies[i].consumer);
++		if (ret) {
++			dev_err(dev, "failed to enable %s: %d\n",
++				imx586->supplies[i].supply, ret);
++			goto disable_supplies;
++		}
++
++		if (i == IMX586_AVDD)
++			fsleep(5 * USEC_PER_MSEC);
++	}
++
++	ret = clk_prepare_enable(imx586->mclk);
++	if (ret) {
++		dev_err(dev, "failed to enable the clock: %d\n", ret);
++		goto disable_supplies;
++	}
++
++	fsleep(10 * USEC_PER_MSEC);
++	gpiod_set_value_cansleep(imx586->reset_gpio, 0);
++
++	/* The vendor waits 2 ms here, other drivers of the chip up to 10 ms */
++	fsleep(10 * USEC_PER_MSEC);
++
++	return 0;
++
++disable_supplies:
++	imx586_disable_supplies(imx586, i);
++
++	return ret;
++}
++
++static int imx586_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct imx586 *imx586 = to_imx586(sd);
++
++	gpiod_set_value_cansleep(imx586->reset_gpio, 1);
++	fsleep(2 * USEC_PER_MSEC);
++
++	clk_disable_unprepare(imx586->mclk);
++
++	imx586_disable_supplies(imx586, IMX586_NUM_SUPPLIES);
++
++	return 0;
++}
++
++static int imx586_identify_sensor(struct imx586 *imx586)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(imx586->regmap, IMX586_REG_CHIP_ID, &val, NULL);
++	if (ret)
++		return dev_err_probe(imx586->dev, ret,
++				     "failed to read the chip id\n");
++
++	if (val != IMX586_CHIP_ID)
++		return dev_err_probe(imx586->dev, -ENODEV,
++				     "chip id mismatch: %x!=%llx\n",
++				     IMX586_CHIP_ID, val);
++
++	return 0;
++}
++
++static int imx586_check_hwcfg(struct imx586 *imx586)
++{
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *ep;
++	unsigned long freq_bitmap;
++	int ret;
++
++	ep = fwnode_graph_get_next_endpoint(dev_fwnode(imx586->dev), NULL);
++	if (!ep)
++		return dev_err_probe(imx586->dev, -EINVAL, "no endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return dev_err_probe(imx586->dev, ret,
++				     "failed to parse the endpoint\n");
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != IMX586_DATA_LANES) {
++		ret = dev_err_probe(imx586->dev, -EINVAL,
++				    "%u data lanes are not supported\n",
++				    bus_cfg.bus.mipi_csi2.num_data_lanes);
++		goto endpoint_free;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(imx586->dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       imx586_link_freq_menu,
++				       ARRAY_SIZE(imx586_link_freq_menu),
++				       &freq_bitmap);
++
++endpoint_free:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int imx586_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct imx586 *imx586;
++	unsigned long freq;
++	unsigned int i;
++	int ret;
++
++	imx586 = devm_kzalloc(dev, sizeof(*imx586), GFP_KERNEL);
++	if (!imx586)
++		return -ENOMEM;
++
++	imx586->dev = dev;
++	v4l2_i2c_subdev_init(&imx586->sd, client, &imx586_subdev_ops);
++	imx586->sd.internal_ops = &imx586_internal_ops;
++
++	imx586->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(imx586->regmap))
++		return dev_err_probe(dev, PTR_ERR(imx586->regmap),
++				     "failed to init CCI\n");
++
++	ret = imx586_check_hwcfg(imx586);
++	if (ret)
++		return ret;
++
++	imx586->mclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(imx586->mclk))
++		return dev_err_probe(dev, PTR_ERR(imx586->mclk),
++				     "failed to get the clock\n");
++
++	freq = clk_get_rate(imx586->mclk);
++	if (freq != IMX586_MCLK_FREQ)
++		return dev_err_probe(dev, -EINVAL,
++				     "clock frequency %lu is not supported\n",
++				     freq);
++
++	imx586->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(imx586->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(imx586->reset_gpio),
++				     "failed to get the reset GPIO\n");
++
++	for (i = 0; i < IMX586_NUM_SUPPLIES; i++)
++		imx586->supplies[i].supply = imx586_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, IMX586_NUM_SUPPLIES,
++				      imx586->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get the supplies\n");
++
++	/* The sensor must be powered on to read its chip id */
++	ret = imx586_power_on(dev);
++	if (ret)
++		return ret;
++
++	ret = imx586_identify_sensor(imx586);
++	if (ret)
++		goto power_off;
++
++	ret = imx586_init_controls(imx586);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init the controls\n");
++		goto power_off;
++	}
++
++	imx586->sd.state_lock = imx586->ctrl_handler.lock;
++	imx586->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	imx586->sd.entity.ops = &imx586_entity_ops;
++	imx586->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	imx586->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = media_entity_pads_init(&imx586->sd.entity, 1, &imx586->pad);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init the media pads\n");
++		goto ctrl_handler_free;
++	}
++
++	ret = v4l2_subdev_init_finalize(&imx586->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to finalize the subdev\n");
++		goto media_entity_cleanup;
++	}
++
++	pm_runtime_set_active(dev);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_enable(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&imx586->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register the subdev\n");
++		goto runtime_pm_disable;
++	}
++
++	pm_runtime_put_autosuspend(dev);
++
++	return 0;
++
++runtime_pm_disable:
++	pm_runtime_disable(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_set_suspended(dev);
++	v4l2_subdev_cleanup(&imx586->sd);
++media_entity_cleanup:
++	media_entity_cleanup(&imx586->sd.entity);
++ctrl_handler_free:
++	v4l2_ctrl_handler_free(&imx586->ctrl_handler);
++power_off:
++	imx586_power_off(dev);
++
++	return ret;
++}
++
++static void imx586_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct device *dev = &client->dev;
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++
++	pm_runtime_disable(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++	if (!pm_runtime_status_suspended(dev)) {
++		imx586_power_off(dev);
++		pm_runtime_set_suspended(dev);
++	}
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(imx586_pm_ops, imx586_power_off,
++				 imx586_power_on, NULL);
++
++static const struct of_device_id imx586_of_match[] = {
++	{ .compatible = "sony,imx586" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, imx586_of_match);
++
++static struct i2c_driver imx586_i2c_driver = {
++	.driver = {
++		.name = "imx586",
++		.pm = pm_ptr(&imx586_pm_ops),
++		.of_match_table = imx586_of_match,
++	},
++	.probe = imx586_probe,
++	.remove = imx586_remove,
++};
++
++module_i2c_driver(imx586_i2c_driver);
++
++MODULE_AUTHOR("Timo <1788603+darknagel@users.noreply.github.com>");
++MODULE_DESCRIPTION("Sony IMX586 image sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.56.0.windows.4
+
