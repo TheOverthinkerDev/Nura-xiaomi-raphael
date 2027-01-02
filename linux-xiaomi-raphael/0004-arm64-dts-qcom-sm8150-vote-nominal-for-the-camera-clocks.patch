@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 10:50:00 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150: Vote nominal for the camera clocks
+
+CAMSS runs camnoc_axi at 400 MHz.  The vendor's camera clock driver lists
+that rate at the nominal level (150 MHz is its limit at low_svs), but camcc
+only asks MMCX for low_svs.
+
+The display shares MMCX and hides the problem while the screen is on.  With
+the screen off, on a Redmi K20 Pro, the first 128 bytes of every 256 in a
+frame were a copy of the second 128, and a stream started right after
+another one mostly delivered no frames.  With this change the sensor's
+colour bars are right byte for byte with the screen off.
+
+The clock controller is suspended while no camera is in use, so the higher
+vote only lasts as long as a stream.
+---
+ arch/arm64/boot/dts/qcom/sm8150.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150.dtsi b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+--- a/arch/arm64/boot/dts/qcom/sm8150.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+@@ -4151,7 +4151,7 @@
+ 			clocks = <&rpmhcc RPMH_CXO_CLK>,
+ 				 <&gcc GCC_CAMERA_AHB_CLK>;
+ 			power-domains = <&rpmhpd SM8150_MMCX>;
+-			required-opps = <&rpmhpd_opp_low_svs>;
++			required-opps = <&rpmhpd_opp_nom>;
+ 			#clock-cells = <1>;
+ 			#reset-cells = <1>;
+ 			#power-domain-cells = <1>;

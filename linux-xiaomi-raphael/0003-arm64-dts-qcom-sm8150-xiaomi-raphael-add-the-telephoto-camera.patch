@@ -13,7 +13,7 @@ digital core regulator enabled by gpio93 and fed from S8C, L17A at 3.1 V
 fed from BOB), the reset line (gpio30), the clock rate and the lane count.
 L17A only feeds the cameras, so its range becomes the vendor's fixed
 voltage, rounded down to the LDO's 8 mV step: 3.096 V.  Rounded up, to
-3.104 V, the enable request is never acknowledged on this phone and RPMh
+3.104 V, the voltage request is never acknowledged on this phone and RPMh
 stops answering altogether.
 
 The other three sensors (IMX586, S5K3L6, S5K3T2) have no mainline driver
@@ -81,7 +81,7 @@ index 608ba00..0e4b544 100644
 -			regulator-max-microvolt = <3008000>;
 +		/*
 +		 * Camera rail only.  Vendor: fixed 3.1 V.  Keep to the step
-+		 * below: at 3.104 V the enable never completes and RPMh hangs.
++		 * below: at 3.104 V the request never completes and RPMh hangs.
 +		 */
 +		vreg_l17a_3p1: ldo17 {
 +			regulator-min-microvolt = <3096000>;
