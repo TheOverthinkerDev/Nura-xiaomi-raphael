@@ -3,7 +3,7 @@
 maintainer="GengWei1997 <gw19970326@gmail.com>"
 pkgname=linux-xiaomi-raphael
 pkgver=7.4
-pkgrel=4
+pkgrel=5
 pkgdesc="Mainline Linux for the Xiaomi Redmi K20 Pro"
 arch="aarch64"
 _carch="arm64"
@@ -61,6 +61,12 @@ makedepends="
 #   0003  the telephoto camera (OV8856) of the Redmi K20 Pro.
 #   0004  the MMCX level the camera clocks need; without it frames are
 #         corrupted whenever the screen is off.
+#   0005  a fix for the OV8856 driver; without it every picture size that
+#         needs the full sensor fails to start.
+#   0006  power for the lens only while the sensor runs, not as long as a
+#         program keeps the camera open.
+#   0007  the range and the default position of the lens in its driver.
+#   0008  the focus motor (DW9763) of the telephoto camera.
 _defconfig="defconfig"
 _commit="d7b78c310a483cc6cfe061b90bbab41c277c9b83"
 source="
@@ -71,6 +77,9 @@ source="
 	0003-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-camera.patch
 	0004-arm64-dts-qcom-sm8150-vote-nominal-for-the-camera-clocks.patch
 	0005-media-i2c-ov8856-keep-the-bus-format-on-a-query.patch
+	0006-media-v4l2-async-power-a-lens-together-with-its-sensor.patch
+	0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
+	0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
 "
 builddir="$srcdir/linux-$_commit"
 
@@ -120,11 +129,14 @@ package() {
 }
 
 sha512sums="
-ea5663857a941d5820330c8de1658df36403a5c50cf299ecea994844f01fa58d68713a1f5403ca2cb57541edc44a73e8f6b402a8e87492381805fcec178e937d  config-xiaomi-raphael.aarch64
+32d3d0d796f8d32651e084430a162ac1b144db8b90c5592e03757cdddb59ab44d2b00f1efc669af02e8978030a2fc168dbf30d9e8918dcf9a6e438a582d60ca4  config-xiaomi-raphael.aarch64
 67ca90755241f197f4acbbca7767bac47323ff3b74d55d393c11ed8216f2c7112ca205aaba5512d53f5c41911aa0e8b4043570cc98e55a85cb541e552d08ffc0  linux-xiaomi-raphael-d7b78c310a483cc6cfe061b90bbab41c277c9b83.tar.gz
 91b867e542c25382d07c4aaae459b0cda0b945c58fcfc11244b5f2d6b1a05b8e0b0be40e9ccaf3d84e6ed5585fcc7fdc49c0ca703f9e2eab6ed5142b4df792d6  0001-media-qcom-camss-add-sm8150-support.patch
 09012ec50d3200b0bddf814511a4c02de6fcb7fc59dbc8ce790e51bdadfc7418c01462f9c8a9b4fdf1941ec0eb194cb46e2f108be7c30b49876c455c6e8bc659  0002-arm64-dts-qcom-sm8150-add-cci-and-camss.patch
 202792e98b799442d17923a3b710b7651af681a0189fffee61b1291ba7f588a1a5e0173ae26785dd8dc41b7263b085bb8d8a23760efbaecee4ed00471a5c5d9d  0003-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-camera.patch
 03c7448453ccb5b49618279e762031205673a081810e569150c8e0c8b1282fbc47379cdf44fa537a479d5ff49859feb6392215075cd5f8a6eaac3ce0a2097a47  0004-arm64-dts-qcom-sm8150-vote-nominal-for-the-camera-clocks.patch
 dc41f25af76c9ca719482dfcf626c46585214dfb8b8455364a8d15dae0a5e2750ef48bf3d75f898309e36f50b08ab5350bbfaccd00a9bd1065a872905f8362ed  0005-media-i2c-ov8856-keep-the-bus-format-on-a-query.patch
+20d23e52b8f2b603283cb366765463be00c7ccd8139e199e2b66cc89eb5fb42d4be66d6b144d2858a735d902464c3b27ed8da64545d154ac541adc233ed93198  0006-media-v4l2-async-power-a-lens-together-with-its-sensor.patch
+968c6c4b03558959c6a1d890affa160e2304bfce9bcc55655751215d20bd78ca8b17fffac70e5bcd4aeeba78dc3f17ee3fa13b955c24ea862f78bea8a52e6969  0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
+ea6d047600b82c114649a5e4b46bacd863dd69939b69f91234a77bbec2f3ca4b92abe137ceb2e605b4c1317c192f9a2175ae83c32292d2a40333d144bd8b63ea  0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
 "

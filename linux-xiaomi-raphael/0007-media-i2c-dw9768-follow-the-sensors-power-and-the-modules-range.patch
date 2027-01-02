@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:07:28 +0700
+Subject: [PATCH] media: i2c: dw9768: Follow the sensor's power and the
+ module's range
+
+Stop powering the motor while the subdev node is open.  The sensor now
+does that through a runtime PM device link.  A position set while the
+motor is off is kept by the control and taken on the next resume, so
+"v4l2-ctl -c focus_absolute=" works at any time.
+
+Add two optional properties.  "dongwoon,focus-range" limits the control to
+the positions the lens module allows; the chip itself accepts 0 to 1023,
+which drives a lens far beyond its travel.  "dongwoon,focus-default" is the
+position to take until somebody asks for another one, so that a camera
+stack without autofocus still gets a usable picture.
+---
+ drivers/media/i2c/dw9768.c | 63 +++++++++++++++++++++++---------------
+ 1 file changed, 39 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
+index f31e0e8..722a849 100644
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -108,6 +108,10 @@ struct dw9768 {
+ 	u32 aac_timing;
+ 	u32 clock_presc;
+ 	u32 move_delay_us;
++
++	/* Lowest and highest position the lens module allows, and the default */
++	u32 focus_range[2];
++	u32 focus_default;
+ };
+ 
+ static inline struct dw9768 *sd_to_dw9768(struct v4l2_subdev *subdev)
+@@ -356,32 +360,24 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct dw9768 *dw9768 = container_of(ctrl->handler,
+ 					     struct dw9768, ctrls);
++	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++	int ret;
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return dw9768_set_dac(dw9768, ctrl->val);
+-
+-	return 0;
+-}
+-
+-static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+-	.s_ctrl = dw9768_set_ctrl,
+-};
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return 0;
+ 
+-static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+-{
+-	return pm_runtime_resume_and_get(sd->dev);
+-}
++	/* Without power the position is only kept; resuming moves there */
++	if (pm_runtime_get_if_active(&client->dev) <= 0)
++		return 0;
+ 
+-static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+-{
+-	pm_runtime_put_autosuspend(sd->dev);
++	ret = dw9768_set_dac(dw9768, ctrl->val);
++	pm_runtime_put_autosuspend(&client->dev);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+-static const struct v4l2_subdev_internal_ops dw9768_int_ops = {
+-	.open = dw9768_open,
+-	.close = dw9768_close,
++static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
++	.s_ctrl = dw9768_set_ctrl,
+ };
+ 
+ static const struct v4l2_subdev_ops dw9768_ops = { };
+@@ -393,9 +389,11 @@ static int dw9768_init_controls(struct dw9768 *dw9768)
+ 
+ 	v4l2_ctrl_handler_init(hdl, 1);
+ 
+-	dw9768->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE, 0,
+-					  DW9768_MAX_FOCUS_POS,
+-					  DW9768_FOCUS_STEPS, 0);
++	dw9768->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
++					  dw9768->focus_range[0],
++					  dw9768->focus_range[1],
++					  DW9768_FOCUS_STEPS,
++					  dw9768->focus_default);
+ 
+ 	if (hdl->error)
+ 		return hdl->error;
+@@ -436,6 +434,24 @@ static int dw9768_probe(struct i2c_client *client)
+ 	fwnode_property_read_u32(dev_fwnode(dev), "dongwoon,aac-timing",
+ 				 &dw9768->aac_timing);
+ 
++	/* Optional range of positions the lens module allows */
++	if (fwnode_property_read_u32_array(dev_fwnode(dev),
++					   "dongwoon,focus-range",
++					   dw9768->focus_range, 2) ||
++	    dw9768->focus_range[0] >= dw9768->focus_range[1] ||
++	    dw9768->focus_range[1] > DW9768_MAX_FOCUS_POS) {
++		dw9768->focus_range[0] = 0;
++		dw9768->focus_range[1] = DW9768_MAX_FOCUS_POS;
++	}
++
++	/* Optional position to take until somebody asks for another one */
++	dw9768->focus_default = dw9768->focus_range[0];
++	fwnode_property_read_u32(dev_fwnode(dev), "dongwoon,focus-default",
++				 &dw9768->focus_default);
++	dw9768->focus_default = clamp(dw9768->focus_default,
++				      dw9768->focus_range[0],
++				      dw9768->focus_range[1]);
++
+ 	dw9768->move_delay_us = dw9768_cal_move_delay(dw9768->aac_mode,
+ 						      dw9768->clock_presc,
+ 						      dw9768->aac_timing);
+@@ -457,7 +473,6 @@ static int dw9768_probe(struct i2c_client *client)
+ 
+ 	/* Initialize subdev */
+ 	dw9768->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+-	dw9768->sd.internal_ops = &dw9768_int_ops;
+ 
+ 	ret = media_entity_pads_init(&dw9768->sd.entity, 0, NULL);
+ 	if (ret < 0)
+-- 
+2.56.0.windows.4
+

@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 18:07:28 +0700
+Subject: [PATCH] media: v4l2-async: Power a lens together with its sensor
+
+Lens drivers power the focus motor while their subdev node is open.
+libcamera keeps that node open for as long as the camera manager exists,
+and a desktop's PipeWire session keeps one from login to logout, so the
+motor would draw its holding current all day on a phone.
+
+The lens only matters while the sensor runs.  Where the ancillary link
+between the two is made, also make the lens a runtime PM supplier of the
+sensor: it is powered before the sensor and released after it.  The link
+is stateless, so it neither delays nor undoes probing of the sensor, and
+a lens without runtime PM is ignored.
+---
+ drivers/media/v4l2-core/v4l2-async.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/v4l2-core/v4l2-async.c b/drivers/media/v4l2-core/v4l2-async.c
+index 460bf3d..bb31243 100644
+--- a/drivers/media/v4l2-core/v4l2-async.c
++++ b/drivers/media/v4l2-core/v4l2-async.c
+@@ -331,13 +331,35 @@ static int v4l2_async_create_ancillary_links(struct v4l2_async_notifier *n,
+ 	}
+ 
+ 	link = media_create_ancillary_link(&n->sd->entity, &sd->entity);
++	if (IS_ERR(link))
++		return PTR_ERR(link);
+ 
+-	return IS_ERR(link) ? PTR_ERR(link) : 0;
++	/*
++	 * A lens is of use only while its sensor runs.  Make it a runtime PM
++	 * supplier of the sensor, so that its driver does not have to guess
++	 * from open file handles when to power it.
++	 */
++	if (sd->entity.function == MEDIA_ENT_F_LENS &&
++	    !device_link_add(n->sd->dev, sd->dev,
++			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME))
++		dev_warn(notifier_dev(n), "failed to link %s to its sensor\n",
++			 dev_name(sd->dev));
++
++	return 0;
+ #else
+ 	return 0;
+ #endif
+ }
+ 
++static void v4l2_async_remove_lens_link(struct v4l2_async_notifier *n,
++					struct v4l2_subdev *sd)
++{
++#if IS_ENABLED(CONFIG_MEDIA_CONTROLLER)
++	if (n->sd && sd->entity.function == MEDIA_ENT_F_LENS)
++		device_link_remove(n->sd->dev, sd->dev);
++#endif
++}
++
+ static int v4l2_async_match_notify(struct v4l2_async_notifier *notifier,
+ 				   struct v4l2_device *v4l2_dev,
+ 				   struct v4l2_subdev *sd,
+@@ -473,6 +495,7 @@ static void v4l2_async_unbind_subdev_one(struct v4l2_async_notifier *notifier,
+ {
+ 	list_move_tail(&asc->asc_entry, &notifier->waiting_list);
+ 	if (list_is_singular(&asc->asc_subdev_entry)) {
++		v4l2_async_remove_lens_link(notifier, asc->sd);
+ 		v4l2_async_nf_call_unbind(notifier, asc->sd, asc);
+ 		v4l2_device_unregister_subdev(asc->sd);
+ 		asc->sd = NULL;
+-- 
+2.56.0.windows.4
+
