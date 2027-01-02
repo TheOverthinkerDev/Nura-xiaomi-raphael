@@ -15,14 +15,14 @@ space on the phone, the contrast of an object 1 to 2 m away rose from 18
 with the motor off to 46 at position 380 and fell to 16 at 580, alike in
 both directions.
 ---
- .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 53 +++++++++++++++++--
- 1 file changed, 48 insertions(+), 5 deletions(-)
+ .../boot/dts/qcom/sm8150-xiaomi-raphael.dts   | 54 +++++++++++++++++--
+ 1 file changed, 49 insertions(+), 5 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
-index 1a3c5f8..379aed6 100644
+index 1a3c5f8..90e84a5 100644
 --- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
-@@ -220,6 +220,23 @@
+@@ -220,6 +220,24 @@
  		pinctrl-0 = <&cam_tele_dvdd_en_default>;
  		pinctrl-names = "default";
  	};
@@ -34,9 +34,10 @@ index 1a3c5f8..379aed6 100644
 +		regulator-min-microvolt = <2800000>;
 +		regulator-max-microvolt = <2800000>;
 +
++		/* Ramp 100 us; the chip was only ever spoken to after 2 ms */
 +		gpio = <&tlmm 84 GPIO_ACTIVE_HIGH>;
 +		enable-active-high;
-+		startup-delay-us = <100>;
++		startup-delay-us = <2000>;
 +
 +		vin-supply = <&vreg_bob>;
 +
@@ -46,7 +47,7 @@ index 1a3c5f8..379aed6 100644
  };
  
  &apps_rsc {
-@@ -730,8 +747,9 @@
+@@ -730,8 +748,9 @@
  
  	/*
  	 * Camera pins, 2 mA and no bias as in the vendor tree.  gpio14 is
@@ -58,7 +59,7 @@ index 1a3c5f8..379aed6 100644
  	 */
  	cam_mclk1_default: cam-mclk1-default-state {
  		pins = "gpio14";
-@@ -754,6 +772,13 @@
+@@ -754,6 +773,13 @@
  		bias-disable;
  	};
  
@@ -72,7 +73,7 @@ index 1a3c5f8..379aed6 100644
  	cam_vio_en_default: cam-vio-en-default-state {
  		pins = "gpio97";
  		function = "gpio";
-@@ -930,15 +955,32 @@
+@@ -930,15 +956,32 @@
   *
   * The vendor power-up sequence for the telephoto is L17A (3.1 V), BOB, the
   * I/O rail, the digital core, MCLK, then reset released.  L17A is fed from
@@ -108,7 +109,7 @@ index 1a3c5f8..379aed6 100644
  	camera@36 {
  		compatible = "ovti,ov8856";
  		reg = <0x36>;
-@@ -957,6 +999,7 @@
+@@ -957,6 +1000,7 @@
  		pinctrl-0 = <&cam_mclk1_default &cam_tele_reset_default>;
  		pinctrl-names = "default";
  

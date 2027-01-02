@@ -3,7 +3,7 @@
 maintainer="GengWei1997 <gw19970326@gmail.com>"
 pkgname=linux-xiaomi-raphael
 pkgver=7.4
-pkgrel=5
+pkgrel=6
 pkgdesc="Mainline Linux for the Xiaomi Redmi K20 Pro"
 arch="aarch64"
 _carch="arm64"
@@ -137,6 +137,6 @@ sha512sums="
 03c7448453ccb5b49618279e762031205673a081810e569150c8e0c8b1282fbc47379cdf44fa537a479d5ff49859feb6392215075cd5f8a6eaac3ce0a2097a47  0004-arm64-dts-qcom-sm8150-vote-nominal-for-the-camera-clocks.patch
 dc41f25af76c9ca719482dfcf626c46585214dfb8b8455364a8d15dae0a5e2750ef48bf3d75f898309e36f50b08ab5350bbfaccd00a9bd1065a872905f8362ed  0005-media-i2c-ov8856-keep-the-bus-format-on-a-query.patch
 20d23e52b8f2b603283cb366765463be00c7ccd8139e199e2b66cc89eb5fb42d4be66d6b144d2858a735d902464c3b27ed8da64545d154ac541adc233ed93198  0006-media-v4l2-async-power-a-lens-together-with-its-sensor.patch
-968c6c4b03558959c6a1d890affa160e2304bfce9bcc55655751215d20bd78ca8b17fffac70e5bcd4aeeba78dc3f17ee3fa13b955c24ea862f78bea8a52e6969  0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
-ea6d047600b82c114649a5e4b46bacd863dd69939b69f91234a77bbec2f3ca4b92abe137ceb2e605b4c1317c192f9a2175ae83c32292d2a40333d144bd8b63ea  0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
+c1202b2ab83641b6ae593983d135d2c042d82b8611e797802678e8f25d0e91406b62f13c3e6c030493274e6a78f418d24587c05397387eed5cb705cae9a3c7a6  0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
+c6e53bc1cce61a1805d9e5fda4c8d9d9b01748e127bc4a3a93a1b146e2dc10be4df60a38274fb256d0773b0dd9dd6643fea6df27771ed1ecb9f8c799dc192acd  0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
 "
