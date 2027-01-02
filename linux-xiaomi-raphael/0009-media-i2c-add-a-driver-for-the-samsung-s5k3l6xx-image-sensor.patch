@@ -34,8 +34,8 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  drivers/media/i2c/Kconfig    |   10 +
  drivers/media/i2c/Makefile   |    1 +
- drivers/media/i2c/s5k3l6xx.c | 1025 ++++++++++++++++++++++++++++++++++
- 3 files changed, 1036 insertions(+)
+ drivers/media/i2c/s5k3l6xx.c | 1030 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 1041 insertions(+)
  create mode 100644 drivers/media/i2c/s5k3l6xx.c
 
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
@@ -73,10 +73,10 @@ index 59e31af..4021a73 100644
  obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
 diff --git a/drivers/media/i2c/s5k3l6xx.c b/drivers/media/i2c/s5k3l6xx.c
 new file mode 100644
-index 0000000..12cc5e7
+index 0000000..42e08bb
 --- /dev/null
 +++ b/drivers/media/i2c/s5k3l6xx.c
-@@ -0,0 +1,1025 @@
+@@ -0,0 +1,1030 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Samsung S5K3L6XX 13 Mpixel image sensor
@@ -642,7 +642,11 @@ index 0000000..12cc5e7
 +
 +	pm_runtime_put(s5k3l6xx->dev);
 +
-+	return ret;
++	/*
++	 * Not an error for the caller: the core would take the stream for
++	 * running and refuse every later start.
++	 */
++	return 0;
 +}
 +
 +static void s5k3l6xx_fill_pad_format(const struct s5k3l6xx_mode *mode,
@@ -1030,6 +1034,7 @@ index 0000000..12cc5e7
 +	}
 +
 +	pm_runtime_set_active(s5k3l6xx->dev);
++	pm_runtime_get_noresume(s5k3l6xx->dev);
 +	pm_runtime_enable(s5k3l6xx->dev);
 +
 +	ret = v4l2_async_register_subdev_sensor(&s5k3l6xx->sd);
@@ -1039,13 +1044,14 @@ index 0000000..12cc5e7
 +		goto subdev_cleanup;
 +	}
 +
-+	pm_runtime_idle(s5k3l6xx->dev);
++	pm_runtime_put(s5k3l6xx->dev);
 +
 +	return 0;
 +
 +subdev_cleanup:
 +	v4l2_subdev_cleanup(&s5k3l6xx->sd);
 +	pm_runtime_disable(s5k3l6xx->dev);
++	pm_runtime_put_noidle(s5k3l6xx->dev);
 +	pm_runtime_set_suspended(s5k3l6xx->dev);
 +
 +media_entity_cleanup:
@@ -1077,9 +1083,8 @@ index 0000000..12cc5e7
 +	}
 +}
 +
-+static const struct dev_pm_ops s5k3l6xx_pm_ops = {
-+	SET_RUNTIME_PM_OPS(s5k3l6xx_power_off, s5k3l6xx_power_on, NULL)
-+};
++static DEFINE_RUNTIME_DEV_PM_OPS(s5k3l6xx_pm_ops, s5k3l6xx_power_off,
++				 s5k3l6xx_power_on, NULL);
 +
 +static const struct of_device_id s5k3l6xx_of_match[] = {
 +	{ .compatible = "samsung,s5k3l6xx" },
@@ -1090,7 +1095,7 @@ index 0000000..12cc5e7
 +static struct i2c_driver s5k3l6xx_i2c_driver = {
 +	.driver = {
 +		.name = "s5k3l6xx",
-+		.pm = &s5k3l6xx_pm_ops,
++		.pm = pm_ptr(&s5k3l6xx_pm_ops),
 +		.of_match_table = s5k3l6xx_of_match,
 +	},
 +	.probe = s5k3l6xx_probe,

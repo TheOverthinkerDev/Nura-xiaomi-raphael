@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TheOverthinkerDev <121602151+TheOverthinkerDev@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 19:21:02 +0700
+Subject: [PATCH] arm64: dts: qcom: sm8150-xiaomi-raphael: Name the
+ telephoto's power domain
+
+MCLK1 does not start unless the camera power domain is on.  While a stream
+runs CAMSS holds it, and at boot the domain is still on, but when the sensor
+resumes on its own the clock stays off: "cam_cc_mclk1_clk status stuck at
+'off'", seen on the phone.  That also breaks reloading the driver.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+index 11d94a3..62473a6 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
++++ b/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+@@ -1158,6 +1158,9 @@
+ 		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+ 		assigned-clock-rates = <19200000>;
+ 
++		/* MCLK1 only runs while this domain is on */
++		power-domains = <&camcc TITAN_TOP_GDSC>;
++
+ 		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
+ 
+ 		dovdd-supply = <&cam_vio_1p8>;
+-- 
+2.56.0.windows.4
+

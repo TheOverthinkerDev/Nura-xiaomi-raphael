@@ -85,6 +85,7 @@ source="
 	0011-media-i2c-add-the-sony-imx586-on-d-phy.patch
 	0012-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-main-camera.patch
 	0013-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-main-focus-motor.patch
+	0014-arm64-dts-qcom-sm8150-xiaomi-raphael-name-the-telephotos-power-domain.patch
 "
 builddir="$srcdir/linux-$_commit"
 
@@ -144,9 +145,10 @@ dc41f25af76c9ca719482dfcf626c46585214dfb8b8455364a8d15dae0a5e2750ef48bf3d75f8983
 20d23e52b8f2b603283cb366765463be00c7ccd8139e199e2b66cc89eb5fb42d4be66d6b144d2858a735d902464c3b27ed8da64545d154ac541adc233ed93198  0006-media-v4l2-async-power-a-lens-together-with-its-sensor.patch
 c1202b2ab83641b6ae593983d135d2c042d82b8611e797802678e8f25d0e91406b62f13c3e6c030493274e6a78f418d24587c05397387eed5cb705cae9a3c7a6  0007-media-i2c-dw9768-follow-the-sensors-power-and-the-modules-range.patch
 c6e53bc1cce61a1805d9e5fda4c8d9d9b01748e127bc4a3a93a1b146e2dc10be4df60a38274fb256d0773b0dd9dd6643fea6df27771ed1ecb9f8c799dc192acd  0008-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-telephoto-focus-motor.patch
-2c32763a89f54e06a85efb9dfd4bd5b95199424cab0e76fc83d178a75052f98f75877074b28f765409331b5acaa132b0def096943a56a42fcd8263e27a016301  0009-media-i2c-add-a-driver-for-the-samsung-s5k3l6xx-image-sensor.patch
+5c628bc5b1215e19dc1ae0df51596368ac33363282455af6292a891192de152acc833db68639a2131b8f671864477a2d435dd2971712029a44b445744388e926  0009-media-i2c-add-a-driver-for-the-samsung-s5k3l6xx-image-sensor.patch
 ca9d5b3a1065e54a3e0a3be2f79446bd3962147b0a7c31e0bff836dcdc969a96695164c088bb0984bfe13b8c25b4f3243449ad038b02ab04732a3d1d31b67516  0010-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-ultrawide-camera.patch
-8d86eec6ae0e967fb183359bb964687130e67c01337a24b8890a7e935292354abd2cdab268816bf3d53680f737619ed350afc80d56b02da6d89602e106ab0da1  0011-media-i2c-add-the-sony-imx586-on-d-phy.patch
+63441e9a4bbb0b1e9973f466aab1b6134fd48046b280bca35e636acac855702ff3cabf6b74734e0fd8039dcfedf2124149655272d16cb36934d9aaee07888a43  0011-media-i2c-add-the-sony-imx586-on-d-phy.patch
 9a3d0ecbba05067cc1ec38a7f8b4325443b0c3b659cdc4ec2abb51a8aec85ffd6964558c937b7e73e99d66f099c9491fdf51ecd373677cd52645cf32922145b2  0012-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-main-camera.patch
 8543a79c30bed147ab07240fc87e37b844a9aec4507522018f11a03a6a1092e7d619ad8de23406a7e599992150504da2bb4ff30b9c55d02cc6adf11bb0eed2d7  0013-arm64-dts-qcom-sm8150-xiaomi-raphael-add-the-main-focus-motor.patch
+21cac2a7275aa077084364cfde14e64e589cca99ac2761adc6f91ca1846c2882da97eb6c42c2049ed8df83e71128bacd90696c6e0ae32ee8fb8363c3b8d12662  0014-arm64-dts-qcom-sm8150-xiaomi-raphael-name-the-telephotos-power-domain.patch
 "

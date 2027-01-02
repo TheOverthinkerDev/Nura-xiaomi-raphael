@@ -32,12 +32,12 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  drivers/media/i2c/Kconfig  |  10 +
  drivers/media/i2c/Makefile |   1 +
- drivers/media/i2c/imx586.c | 905 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 916 insertions(+)
+ drivers/media/i2c/imx586.c | 916 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 927 insertions(+)
  create mode 100644 drivers/media/i2c/imx586.c
 
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 11c3025..8c044d9 100644
+index eddfb90..eb2fadb 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
 @@ -321,6 +321,16 @@ config VIDEO_IMX576
@@ -58,7 +58,7 @@ index 11c3025..8c044d9 100644
  	tristate "Sony IMX678 sensor support"
  	depends on GPIOLIB
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index 59e31af..769abb2 100644
+index 4021a73..b0cd5d0 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
 @@ -64,6 +64,7 @@ obj-$(CONFIG_VIDEO_IMX412) += imx412.o
@@ -71,10 +71,10 @@ index 59e31af..769abb2 100644
  obj-$(CONFIG_VIDEO_ISL7998X) += isl7998x.o
 diff --git a/drivers/media/i2c/imx586.c b/drivers/media/i2c/imx586.c
 new file mode 100644
-index 0000000..796b49d
+index 0000000..b275130
 --- /dev/null
 +++ b/drivers/media/i2c/imx586.c
-@@ -0,0 +1,905 @@
+@@ -0,0 +1,916 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Sony IMX586 image sensor driver, D-PHY with four data lanes
@@ -587,9 +587,20 @@ index 0000000..796b49d
 +	if (ret)
 +		dev_err(imx586->dev, "failed to stop streaming: %d\n", ret);
 +
++	/*
++	 * The sensor finishes the frame it is sending before it stops.  It
++	 * keeps its power for a while, and the next start must not set the
++	 * PLLs of a running sensor.
++	 */
++	fsleep(34 * USEC_PER_MSEC);
++
 +	pm_runtime_put_autosuspend(imx586->dev);
 +
-+	return ret;
++	/*
++	 * Not an error for the caller: the core would take the stream for
++	 * running and refuse every later start.
++	 */
++	return 0;
 +}
 +
 +/* There is one mode and one format, so whatever is asked for, this is it */
